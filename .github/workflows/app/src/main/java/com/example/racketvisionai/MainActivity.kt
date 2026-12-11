@@ -47,12 +47,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -73,7 +73,6 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.max
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 // ==========================================
 // 1. NAVIGATION, SPORT MODES & BIOMECHANICS
@@ -95,6 +94,16 @@ enum class AppRoute {
     CAMERA_RALLY
 }
 
+enum class AiMode(val label: String, val shortLabel: String) {
+    OFFLINE("Offline AI", "Offline"),
+    ONLINE("Online AI", "Online")
+}
+
+enum class FilmingOrientation(val label: String) {
+    VERTICAL("Vertical"),
+    HORIZONTAL("Horizontal")
+}
+
 enum class RacketSport(val label: String, val upperLabel: String) {
     TENNIS("Tennis", "TENNIS"),
     PADEL("Padel", "PADEL"),
@@ -102,7 +111,6 @@ enum class RacketSport(val label: String, val upperLabel: String) {
 }
 
 enum class StrokeType(val label: String, val upperLabel: String) {
-    SERVE("Serve", "SERVE"),
     VOLLEY("Volley", "VOLLEY"),
     FOREHAND("Forehand", "FOREHAND"),
     BACKHAND("Backhand", "BACKHAND")
@@ -116,7 +124,6 @@ enum class BackhandStyle(val shortCode: String, val label: String) {
 fun shotsFor(sport: RacketSport, stroke: StrokeType, backhandStyle: BackhandStyle): List<String> {
     return when (sport) {
         RacketSport.TENNIS -> when (stroke) {
-            StrokeType.SERVE -> listOf("FLAT SERVE", "SLICE SERVE", "KICK SERVE")
             StrokeType.VOLLEY -> listOf("FOREHAND VOLLEY", "BACKHAND VOLLEY", "DROP VOLLEY")
             StrokeType.FOREHAND -> listOf("TOPSPIN FOREHAND", "FLAT FOREHAND", "INSIDE-OUT FOREHAND")
             StrokeType.BACKHAND -> listOf(
@@ -126,7 +133,6 @@ fun shotsFor(sport: RacketSport, stroke: StrokeType, backhandStyle: BackhandStyl
             )
         }
         RacketSport.PADEL -> when (stroke) {
-            StrokeType.SERVE -> listOf("UNDERARM SERVE", "SLICE SERVE", "DEEP WALL SERVE")
             StrokeType.VOLLEY -> listOf("BLOCK VOLLEY", "AGGRESSIVE VOLLEY", "WALL REBOUND")
             StrokeType.FOREHAND -> listOf("CONTROL FOREHAND", "BAJADA / TOPSPIN", "CHIOUITA")
             StrokeType.BACKHAND -> listOf(
@@ -136,7 +142,6 @@ fun shotsFor(sport: RacketSport, stroke: StrokeType, backhandStyle: BackhandStyl
             )
         }
         RacketSport.PICKLEBALL -> when (stroke) {
-            StrokeType.SERVE -> listOf("DEEP DRIVE SERVE", "TOPSPIN SERVE", "DROP SERVE")
             StrokeType.VOLLEY -> listOf("PUNCH VOLLEY", "BLOCK AT KITCHEN", "SPEED-UP")
             StrokeType.FOREHAND -> listOf("SOFT DINK", "THIRD-SHOT DROP", "DRIVE FOREHAND")
             StrokeType.BACKHAND -> listOf(
@@ -184,7 +189,8 @@ fun buildRallySummary(
     elapsedSeconds: Int,
     sport: RacketSport,
     stroke: StrokeType,
-    shot: String
+    shot: String,
+    aiMode: AiMode
 ): RallySummary {
     val safeDuration = elapsedSeconds.coerceAtLeast(1)
     if (samples.isEmpty()) {
@@ -196,7 +202,7 @@ fun buildRallySummary(
             totalReps = finalMetrics.totalReps,
             topAlert = finalMetrics.habitAlert,
             alertCount = if (finalMetrics.habitAlert != null) 1 else 0,
-            feedbackHeadline = "Rally Complete (${safeDuration}s)",
+            feedbackHeadline = "$sport • $shot (${safeDuration}s • ${aiMode.shortLabel})",
             feedbackDetail = finalMetrics.coachingTip
         )
     }
@@ -210,11 +216,11 @@ fun buildRallySummary(
 
     val detail = when {
         topAlert != null ->
-            "In ${safeDuration}s of $sport $stroke ($shot), your main trigger was \"$topAlert\" ($alertCount frames). Avg form: $avgScore%, avg knee angle: ${avgKnee}°."
+            "[${aiMode.label}] In ${safeDuration}s of $sport $stroke ($shot), your main trigger was \"$topAlert\" ($alertCount frames). Avg form: $avgScore%, avg knee angle: ${avgKnee}°."
         avgScore >= 82 ->
-            "Strong ${safeDuration}s $sport $stroke ($shot) rally! Avg form $avgScore% with consistent leg load (${avgKnee}° avg knee angle) and ${finalMetrics.cleanReps}/${finalMetrics.totalReps} clean reps."
+            "[${aiMode.label}] Strong ${safeDuration}s $sport $stroke ($shot) rally! Avg form $avgScore% with consistent leg load (${avgKnee}° avg knee angle) and ${finalMetrics.cleanReps}/${finalMetrics.totalReps} clean reps."
         else ->
-            "Solid ${safeDuration}s $sport $stroke ($shot) block (avg form $avgScore%). Focus on staying low and keeping contact out in front through fatigue."
+            "[${aiMode.label}] Solid ${safeDuration}s $sport $stroke ($shot) block (avg form $avgScore%). Focus on staying low and keeping contact out in front through fatigue."
     }
 
     return RallySummary(
@@ -225,7 +231,7 @@ fun buildRallySummary(
         totalReps = finalMetrics.totalReps,
         topAlert = topAlert,
         alertCount = alertCount,
-        feedbackHeadline = "$sport • $shot (${safeDuration}s)",
+        feedbackHeadline = "$sport • $shot (${safeDuration}s • ${aiMode.shortLabel})",
         feedbackDetail = detail
     )
 }
@@ -242,6 +248,8 @@ class GroundstrokeAnalyzer(
     var currentShot: String = "TOPSPIN FOREHAND"
     var backhandStyle: BackhandStyle = BackhandStyle.ONE_HANDED
     var isLeftHanded: Boolean = false
+    var aiMode: AiMode = AiMode.OFFLINE
+    var isFrontCamera: Boolean = false
 
     private var cleanRepCount = 0
     private var totalRepCount = 0
@@ -284,6 +292,9 @@ class GroundstrokeAnalyzer(
         val bitmap = imageProxy.toBitmap()
         val matrix = Matrix().apply {
             postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
+            if (isFrontCamera) {
+                postScale(-1f, 1f)
+            }
         }
         val rotatedBitmap = Bitmap.createBitmap(
             bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
@@ -317,6 +328,7 @@ class GroundstrokeAnalyzer(
         var habitWarning: String? = null
         var tip = ""
         var score = 80
+        val modeTag = if (aiMode == AiMode.ONLINE) "[Online AI • $currentShot]" else "[Offline AI • $currentShot]"
 
         when (currentSport) {
             RacketSport.TENNIS -> {
@@ -327,11 +339,11 @@ class GroundstrokeAnalyzer(
                 if (kneeAngle > 148) {
                     habitWarning = "Stiff Knees — Load Legs!"
                     val diff = kneeAngle - 120
-                    tip = "[$currentShot] Bend knees ${diff}° deeper for heavy topspin power"
+                    tip = "$modeTag Bend knees ${diff}° deeper for heavy topspin power"
                 } else if (elbowAngle < 105) {
-                    tip = "[$currentShot] Extend hitting arm out in front of your front hip at contact"
+                    tip = "$modeTag Extend hitting arm out in front of your front hip at contact"
                 } else {
-                    tip = "[$currentShot] Great Tennis unit turn! Low-to-high brush through the ball"
+                    tip = "$modeTag Great Tennis unit turn! Low-to-high brush through the ball"
                 }
             }
 
@@ -342,11 +354,11 @@ class GroundstrokeAnalyzer(
 
                 if (isOverSwinging) {
                     habitWarning = "TENNIS BACKSWING ALERT!"
-                    tip = "[$currentShot] Keep paddle in front of your torso — shorten swing for glass rebounds"
+                    tip = "$modeTag Keep paddle in front of your torso — shorten swing for glass rebounds"
                 } else if (kneeAngle > 142) {
-                    tip = "[$currentShot] Get lower in your knees for low padel wall bounces"
+                    tip = "$modeTag Get lower in your knees for low padel wall bounces"
                 } else {
-                    tip = "[$currentShot] Compact Padel ready stance! Clean block and control in front"
+                    tip = "$modeTag Compact Padel ready stance! Clean block and control in front"
                 }
             }
 
@@ -357,11 +369,11 @@ class GroundstrokeAnalyzer(
 
                 if (isBigSwing) {
                     habitWarning = "BIG SWING / WRIST FLICK ALERT!"
-                    tip = "[$currentShot] Lock your wrist and lift softly from the shoulder at the kitchen line"
+                    tip = "$modeTag Lock your wrist and lift softly from the shoulder at the kitchen line"
                 } else if (kneeAngle > 138) {
-                    tip = "[$currentShot] Drop hips lower at the Non-Volley Zone for fast hands"
+                    tip = "$modeTag Drop hips lower at the Non-Volley Zone for fast hands"
                 } else {
-                    tip = "[$currentShot] Textbook Pickleball dink posture! Soft hands and low centre of gravity"
+                    tip = "$modeTag Textbook Pickleball dink posture! Soft hands and low centre of gravity"
                 }
             }
         }
@@ -461,18 +473,24 @@ fun RacketVisionApp() {
     var selectedShot by remember { mutableStateOf("TOPSPIN FOREHAND") }
     var backhandStyle by remember { mutableStateOf(BackhandStyle.ONE_HANDED) }
     var isLeftHanded by remember { mutableStateOf(false) }
+    var aiMode by remember { mutableStateOf(AiMode.OFFLINE) }
 
     val handLabel = if (isLeftHanded) "Left-Handed" else "Right-Handed"
 
     when (currentRoute) {
         AppRoute.START -> GripStyleStartScreen(
             isLeftHanded = isLeftHanded,
+            aiMode = aiMode,
             onToggleHandedness = { isLeftHanded = !isLeftHanded },
+            onToggleAiMode = {
+                aiMode = if (aiMode == AiMode.OFFLINE) AiMode.ONLINE else AiMode.OFFLINE
+            },
             onStart = { currentRoute = AppRoute.SELECT_SPORT }
         )
 
         AppRoute.SELECT_SPORT -> GripStyleSportScreen(
             handLabel = handLabel,
+            aiMode = aiMode,
             onSelectSport = { sport ->
                 selectedSport = sport
                 currentRoute = AppRoute.SELECT_STROKE
@@ -514,6 +532,7 @@ fun RacketVisionApp() {
             selectedShot = selectedShot,
             backhandStyle = backhandStyle,
             isLeftHanded = isLeftHanded,
+            aiMode = aiMode,
             onBackToShots = { currentRoute = AppRoute.SELECT_SHOT }
         )
     }
@@ -557,7 +576,9 @@ private fun CourtBackdrop(content: @Composable BoxScope.() -> Unit) {
 @Composable
 private fun GripStyleStartScreen(
     isLeftHanded: Boolean,
+    aiMode: AiMode,
     onToggleHandedness: () -> Unit,
+    onToggleAiMode: () -> Unit,
     onStart: () -> Unit
 ) {
     CourtBackdrop {
@@ -597,7 +618,7 @@ private fun GripStyleStartScreen(
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             FilterChip(
                 selected = isLeftHanded,
@@ -618,6 +639,31 @@ private fun GripStyleStartScreen(
                     selected = isLeftHanded,
                     borderColor = NeonGreen.copy(alpha = 0.5f),
                     selectedBorderColor = NeonGreen
+                )
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            FilterChip(
+                selected = aiMode == AiMode.ONLINE,
+                onClick = onToggleAiMode,
+                label = {
+                    Text(
+                        text = "AI Engine: ${aiMode.label} (Tap to switch)",
+                        color = if (aiMode == AiMode.ONLINE) NeonCyan else NeonGreen,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = DarkPillBg,
+                    selectedContainerColor = Color(0xFF0E252B)
+                ),
+                border = FilterChipDefaults.filterChipBorder(
+                    enabled = true,
+                    selected = aiMode == AiMode.ONLINE,
+                    borderColor = NeonCyan.copy(alpha = 0.5f),
+                    selectedBorderColor = NeonCyan
                 )
             )
 
@@ -647,6 +693,7 @@ private fun GripStyleStartScreen(
 @Composable
 private fun GripStyleSportScreen(
     handLabel: String,
+    aiMode: AiMode,
     onSelectSport: (RacketSport) -> Unit,
     onMainMenu: () -> Unit
 ) {
@@ -672,7 +719,7 @@ private fun GripStyleSportScreen(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "$handLabel • Select\nSport",
+                    text = "$handLabel • ${aiMode.shortLabel}\nSelect Sport",
                     color = Color.White,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
@@ -829,21 +876,26 @@ private fun GripStyleStrokeScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 22.dp, vertical = 20.dp),
+                                .padding(horizontal = 20.dp, vertical = 20.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = title,
                                 color = Color.White,
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.ExtraBold
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 12.dp)
                             )
                             Text(
                                 text = "Shots →",
                                 color = NeonCyan,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -965,22 +1017,26 @@ private fun GripStyleShotScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 22.dp, vertical = 20.dp),
+                                .padding(horizontal = 20.dp, vertical = 20.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = shotName,
                                 color = Color.White,
-                                fontSize = 18.sp,
+                                fontSize = 17.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.weight(1f)
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 12.dp)
                             )
                             Text(
                                 text = "60s Rally →",
                                 color = NeonGreen,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -1003,13 +1059,15 @@ fun GroundstrokeCameraScreen(
     selectedShot: String,
     backhandStyle: BackhandStyle,
     isLeftHanded: Boolean,
+    aiMode: AiMode,
     onBackToShots: () -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as ComponentActivity
 
     var metrics by remember { mutableStateOf(GroundstrokeMetrics()) }
-    var showGhostPro by remember { mutableStateOf(true) }
+    var isFrontCamera by remember { mutableStateOf(false) }
+    var orientation by remember { mutableStateOf(FilmingOrientation.VERTICAL) }
     var isRecording by remember { mutableStateOf(false) }
     var secondsRemaining by remember { mutableIntStateOf(RALLY_DURATION_SECONDS) }
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
@@ -1026,12 +1084,14 @@ fun GroundstrokeCameraScreen(
         }
     }
 
-    LaunchedEffect(selectedSport, selectedStroke, selectedShot, backhandStyle, isLeftHanded) {
+    LaunchedEffect(selectedSport, selectedStroke, selectedShot, backhandStyle, isLeftHanded, aiMode, isFrontCamera) {
         analyzer.currentSport = selectedSport
         analyzer.currentStroke = selectedStroke
         analyzer.currentShot = selectedShot
         analyzer.backhandStyle = backhandStyle
         analyzer.isLeftHanded = isLeftHanded
+        analyzer.aiMode = aiMode
+        analyzer.isFrontCamera = isFrontCamera
     }
 
     LaunchedEffect(isRecording, metrics.formScore, metrics.kneeBendAngle, metrics.habitAlert) {
@@ -1056,7 +1116,8 @@ fun GroundstrokeCameraScreen(
             elapsedSeconds = elapsed,
             sport = selectedSport,
             stroke = selectedStroke,
-            shot = selectedShot
+            shot = selectedShot,
+            aiMode = aiMode
         )
         activeRecording?.stop()
         activeRecording = null
@@ -1093,11 +1154,18 @@ fun GroundstrokeCameraScreen(
                 elapsedSeconds = RALLY_DURATION_SECONDS,
                 sport = selectedSport,
                 stroke = selectedStroke,
-                shot = selectedShot
+                shot = selectedShot,
+                aiMode = aiMode
             ),
             onClose = { savedReplayUri = null }
         )
         return
+    }
+
+    val cameraSelector = if (isFrontCamera) {
+        CameraSelector.DEFAULT_FRONT_CAMERA
+    } else {
+        CameraSelector.DEFAULT_BACK_CAMERA
     }
 
     Box(
@@ -1105,77 +1173,98 @@ fun GroundstrokeCameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                val previewView = PreviewView(ctx)
-                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                cameraProviderFuture.addListener({
-                    val cameraProvider = cameraProviderFuture.get()
-                    val preview = Preview.Builder().build().also {
-                        it.setSurfaceProvider(previewView.surfaceProvider)
+        // Camera viewfinder: full-bleed for Vertical, 16:9 letterboxed box for Horizontal
+        Box(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .then(
+                    if (orientation == FilmingOrientation.VERTICAL) {
+                        Modifier.fillMaxSize()
+                    } else {
+                        Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
                     }
-
-                    val recorder = Recorder.Builder()
-                        .setQualitySelector(QualitySelector.from(Quality.FHD))
-                        .build()
-                    videoCapture = VideoCapture.withOutput(recorder)
-
-                    val imageAnalysis = ImageAnalysis.Builder()
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build()
-                        .also {
-                            it.setAnalyzer(analysisExecutor) { proxy ->
-                                analyzer.analyzeFrame(proxy)
-                            }
+                )
+        ) {
+            AndroidView(
+                key = "$isFrontCamera-$orientation",
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    val previewView = PreviewView(ctx).apply {
+                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                    }
+                    val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+                    cameraProviderFuture.addListener({
+                        val cameraProvider = cameraProviderFuture.get()
+                        val preview = Preview.Builder().build().also {
+                            it.setSurfaceProvider(previewView.surfaceProvider)
                         }
 
-                    cameraProvider.unbindAll()
-                    cameraProvider.bindToLifecycle(
-                        activity,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview,
-                        videoCapture,
-                        imageAnalysis
-                    )
-                }, ContextCompat.getMainExecutor(ctx))
-                previewView
-            }
-        )
+                        val recorder = Recorder.Builder()
+                            .setQualitySelector(QualitySelector.from(Quality.FHD))
+                            .build()
+                        videoCapture = VideoCapture.withOutput(recorder)
 
-        if (showGhostPro) {
-            GroundstrokeGhostOverlay(
-                sport = selectedSport,
-                playerLandmarks = metrics.landmarks,
-                isLeftHanded = isLeftHanded
+                        val imageAnalysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+                            .also {
+                                it.setAnalyzer(analysisExecutor) { proxy ->
+                                    analyzer.analyzeFrame(proxy)
+                                }
+                            }
+
+                        cameraProvider.unbindAll()
+                        cameraProvider.bindToLifecycle(
+                            activity,
+                            cameraSelector,
+                            preview,
+                            videoCapture,
+                            imageAnalysis
+                        )
+                    }, ContextCompat.getMainExecutor(ctx))
+                    previewView
+                }
             )
+
+            GroundstrokeStickOverlay(metrics)
         }
 
-        GroundstrokeStickOverlay(metrics)
-
+        // Top HUD: back button, 60s countdown, camera flip, and vertical/horizontal toggle
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(top = 8.dp, start = 14.dp, end = 14.dp)
+                .padding(top = 8.dp, start = 12.dp, end = 12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TextButton(
-                    onClick = {
+                Surface(
+                    shape = CircleShape,
+                    color = DarkPillBg,
+                    modifier = Modifier.clickable {
                         if (isRecording) finishRallyRecording()
                         onBackToShots()
                     }
                 ) {
-                    Text("← Shots", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "← Shots",
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
                 }
 
                 Surface(
                     shape = CircleShape,
-                    color = if (isRecording) Color(0xCCFF3B30) else DarkPillBg
+                    color = if (isRecording) Color(0xE6FF3B30) else DarkPillBg
                 ) {
                     val mins = secondsRemaining / 60
                     val secs = secondsRemaining % 60
@@ -1184,23 +1273,64 @@ fun GroundstrokeCameraScreen(
                         color = Color.White,
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 14.sp,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                     )
                 }
 
-                FilterChip(
-                    selected = showGhostPro,
-                    onClick = { showGhostPro = !showGhostPro },
-                    label = { Text("Ghost", fontSize = 11.sp, maxLines = 1) }
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Surface(
+                        shape = CircleShape,
+                        color = DarkPillBg,
+                        modifier = Modifier.clickable { isFrontCamera = !isFrontCamera }
+                    ) {
+                        Text(
+                            text = if (isFrontCamera) "Front" else "Back",
+                            color = NeonCyan,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = CircleShape,
+                        color = DarkPillBg,
+                        modifier = Modifier.clickable {
+                            orientation = if (orientation == FilmingOrientation.VERTICAL) {
+                                FilmingOrientation.HORIZONTAL
+                            } else {
+                                FilmingOrientation.VERTICAL
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = if (orientation == FilmingOrientation.VERTICAL) "Vert" else "Horiz",
+                            color = NeonGreen,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                }
             }
 
             Text(
-                text = "${selectedSport.upperLabel} • $selectedShot",
+                text = "${selectedSport.upperLabel} • $selectedShot • ${aiMode.shortLabel}",
                 color = NeonGreen,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(top = 2.dp)
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .background(Color(0x99000000), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             )
 
             metrics.habitAlert?.let { alertMsg ->
@@ -1221,6 +1351,7 @@ fun GroundstrokeCameraScreen(
             }
         }
 
+        // Bottom HUD: record button + live telemetry card
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1271,7 +1402,9 @@ fun GroundstrokeCameraScreen(
                 Text(
                     text = if (isRecording) "STOP & REVIEW RALLY" else "START 60s RALLY",
                     color = if (isRecording) Color.White else Color.Black,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
@@ -1305,7 +1438,7 @@ fun GroundstrokeCameraScreen(
 }
 
 // ==========================================
-// 5. NEON STICK FIGURE, GHOST & REPLAY
+// 5. NEON STICK FIGURE & REPLAY
 // ==========================================
 
 @Composable
@@ -1375,97 +1508,6 @@ fun SportMetricGauge(label: String, value: String, ringColor: Color, modifier: M
             fontSize = 11.sp,
             maxLines = 1
         )
-    }
-}
-
-@Composable
-fun GroundstrokeGhostOverlay(
-    sport: RacketSport,
-    playerLandmarks: List<NormalizedLandmark>,
-    isLeftHanded: Boolean
-) {
-    val proTemplate = remember(sport, isLeftHanded) {
-        val raw = when (sport) {
-            RacketSport.TENNIS -> mapOf(
-                0 to Offset(0.50f, 0.34f),
-                11 to Offset(0.44f, 0.41f), 12 to Offset(0.56f, 0.42f),
-                13 to Offset(0.38f, 0.48f), 14 to Offset(0.66f, 0.46f),
-                15 to Offset(0.45f, 0.44f), 16 to Offset(0.72f, 0.40f),
-                23 to Offset(0.45f, 0.56f), 24 to Offset(0.55f, 0.56f),
-                25 to Offset(0.38f, 0.70f), 26 to Offset(0.61f, 0.70f),
-                27 to Offset(0.35f, 0.85f), 28 to Offset(0.64f, 0.85f)
-            )
-            RacketSport.PADEL -> mapOf(
-                0 to Offset(0.50f, 0.37f),
-                11 to Offset(0.44f, 0.44f), 12 to Offset(0.56f, 0.44f),
-                13 to Offset(0.42f, 0.52f), 14 to Offset(0.58f, 0.52f),
-                15 to Offset(0.47f, 0.46f), 16 to Offset(0.53f, 0.46f),
-                23 to Offset(0.45f, 0.59f), 24 to Offset(0.55f, 0.59f),
-                25 to Offset(0.39f, 0.72f), 26 to Offset(0.61f, 0.72f),
-                27 to Offset(0.37f, 0.86f), 28 to Offset(0.63f, 0.86f)
-            )
-            RacketSport.PICKLEBALL -> mapOf(
-                0 to Offset(0.50f, 0.39f),
-                11 to Offset(0.44f, 0.46f), 12 to Offset(0.56f, 0.46f),
-                13 to Offset(0.42f, 0.54f), 14 to Offset(0.58f, 0.54f),
-                15 to Offset(0.48f, 0.47f), 16 to Offset(0.52f, 0.47f),
-                23 to Offset(0.45f, 0.61f), 24 to Offset(0.55f, 0.61f),
-                25 to Offset(0.38f, 0.74f), 26 to Offset(0.62f, 0.74f),
-                27 to Offset(0.36f, 0.87f), 28 to Offset(0.64f, 0.87f)
-            )
-        }
-        if (isLeftHanded) raw.mapValues { (_, pt) -> Offset(1f - pt.x, pt.y) } else raw
-    }
-
-    val alignmentScore = remember(playerLandmarks, proTemplate) {
-        if (playerLandmarks.size < 29) 0 else {
-            var totalDist = 0f
-            var count = 0
-            proTemplate.forEach { (idx, targetPt) ->
-                val p = playerLandmarks[idx]
-                val dx = p.x() - targetPt.x
-                val dy = p.y() - targetPt.y
-                totalDist += sqrt(dx * dx + dy * dy)
-                count++
-            }
-            ((1f - (totalDist / count) * 3.5f) * 100).toInt().coerceIn(0, 100)
-        }
-    }
-
-    val isLocked = alignmentScore >= 85
-    val ghostColor = if (isLocked) Color(0xAA00FF88) else Color(0x7700E5FF)
-
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        val w = size.width
-        val h = size.height
-        val dashEffect = PathEffect.dashPathEffect(floatArrayOf(22f, 14f), 0f)
-
-        val bones = listOf(
-            11 to 12, 11 to 13, 13 to 15, 12 to 14, 14 to 16,
-            11 to 23, 12 to 24, 23 to 24, 23 to 25, 25 to 27, 24 to 26, 26 to 28
-        )
-
-        bones.forEach { (a, b) ->
-            val start = proTemplate[a] ?: return@forEach
-            val end = proTemplate[b] ?: return@forEach
-            drawLine(
-                color = ghostColor,
-                start = Offset(start.x * w, start.y * h),
-                end = Offset(end.x * w, end.y * h),
-                strokeWidth = 11f,
-                cap = StrokeCap.Round,
-                pathEffect = if (isLocked) null else dashEffect
-            )
-        }
-
-        proTemplate[0]?.let { head ->
-            drawCircle(
-                color = ghostColor,
-                radius = 26f,
-                center = Offset(head.x * w, head.y * h),
-                style = Stroke(width = 6f)
-            )
-        }
     }
 }
 
@@ -1564,7 +1606,7 @@ fun GroundstrokeReplayScreen(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 listOf(0.25f to "0.25x Slow", 0.5f to "0.5x Slow", 1.0f to "1.0x Live").forEach { (speed, label) ->
                     FilterChip(
@@ -1574,7 +1616,14 @@ fun GroundstrokeReplayScreen(
                             exoPlayer.playbackParameters = PlaybackParameters(speed)
                             exoPlayer.play()
                         },
-                        label = { Text(label) }
+                        label = {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     )
                 }
             }
