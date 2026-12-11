@@ -47,6 +47,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -60,6 +61,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.google.mediapipe.framework.image.BitmapImageBuilder
@@ -75,6 +78,7 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 // ==========================================
@@ -347,7 +351,7 @@ fun buildRallySummary(
     val alertCount = topAlertEntry?.value ?: if (topAlert != null) 1 else 0
 
     val reps = if (frames.isNotEmpty()) {
-        max(1, frames.size / 6)
+        max(1, frames.size / 8)
     } else {
         fallbackMetrics.totalReps
     }
@@ -361,17 +365,14 @@ fun buildRallySummary(
         fallbackMetrics.cleanReps
     }
 
-    val armsText = "Arms: ${avgElbow}° avg hitting-arm angle — ${if (avgElbow in 115..165) "clean extension through contact" else "work on smooth extension out in front"}."
-    val bodyText = "Body: ${avgTorso}° trunk/hip alignment — ${if (avgTorso in 140..178) "stable core rotation" else "keep torso balanced into the shot"}."
-    val legsText = "Legs: ${avgKnee}° avg knee angle — ${if (avgKnee <= 138) "good athletic leg load" else "bend knees lower to drive power"}."
+    val armsText = "Arms (${avgElbow}°): ${if (avgElbow in 115..165) "Good hitting-arm extension through contact" else "Extend arm more smoothly out in front"}."
+    val bodyText = "Body (${avgTorso}°): ${if (avgTorso in 140..178) "Balanced trunk/hip alignment during rotation" else "Keep torso steady as you rotate"}."
+    val legsText = "Legs (${avgKnee}°): ${if (avgKnee <= 138) "Active knee bend loading power" else "Bend knees deeper to load legs"}."
 
-    val detail = when {
-        topAlert != null ->
-            "[${aiMode.label}] ${safeDuration}s $sport $stroke ($shot): main issue \"$topAlert\" ($alertCount tracked frames). $armsText $legsText"
-        frames.isNotEmpty() ->
-            "[${aiMode.label}] ${safeDuration}s $sport $stroke ($shot) tracked ${frames.size} pose frames (avg $avgScore%). $armsText $bodyText $legsText"
-        else ->
-            "[${aiMode.label}] ${safeDuration}s $sport $stroke ($shot) summary (avg $avgScore%). $armsText $bodyText $legsText"
+    val detail = if (topAlert != null) {
+        "[${aiMode.shortLabel}] Top focus: $topAlert ($alertCount frames). Avg form $avgScore% across ${frames.size} tracked frames."
+    } else {
+        "[${aiMode.shortLabel}] Avg form $avgScore% across ${frames.size} tracked frames in ${safeDuration}s ($sport • $shot)."
     }
 
     val checkpoints = listOf(
@@ -437,14 +438,14 @@ suspend fun analyzeVideoFileForPose(
             .setBaseOptions(baseOptions)
             .setRunningMode(RunningMode.VIDEO)
             .setNumPoses(1)
-            .setMinPoseDetectionConfidence(0.45f)
-            .setMinTrackingConfidence(0.45f)
+            .setMinPoseDetectionConfidence(0.4f)
+            .setMinTrackingConfidence(0.4f)
             .build()
         landmarker = PoseLandmarker.createFromOptions(context, options)
 
-        val stepMs = 350L
+        val stepMs = 200L
         var posMs = 0L
-        while (posMs <= durationMs && tracked.size < 160) {
+        while (posMs <= durationMs && tracked.size < 220) {
             val frameBitmap = retriever.getFrameAtTime(
                 posMs * 1000L,
                 MediaMetadataRetriever.OPTION_CLOSEST
@@ -2072,11 +2073,32 @@ fun GroundstrokeCameraScreen(
 // 5. STICKMAN SKELETON & ANALYSIS REPLAY SCREEN
 // ==========================================
 
+private fun computeFittedVideoRect(
+    containerWidth: Float,
+    containerHeight: Float,
+    videoAspectRatio: Float
+): Rect {
+    if (containerWidth <= 0f || containerHeight <= 0f || videoAspectRatio <= 0f) {
+        return Rect(0f, 0f, containerWidth, containerHeight)
+    }
+    val containerAspect = containerWidth / containerHeight
+    return if (videoAspectRatio > containerAspect) {
+        val fittedHeight = containerWidth / videoAspectRatio
+        val top = (containerHeight - fittedHeight) / 2f
+        Rect(0f, top, containerWidth, top + fittedHeight)
+    } else {
+        val fittedWidth = containerHeight * videoAspectRatio
+        val left = (containerWidth - fittedWidth) / 2f
+        Rect(left, 0f, left + fittedWidth, containerHeight)
+    }
+}
+
 @Composable
 fun GroundstrokeStickOverlay(
     landmarks: List<NormalizedLandmark>,
     hasAlert: Boolean = false,
-    focusPart: BodyFocusPart? = null
+    focusPart: BodyFocusPart? = null,
+    videoAspectRatio: Float = 0f
 ) {
     if (landmarks.isEmpty()) return
 
@@ -2085,16 +2107,39 @@ fun GroundstrokeStickOverlay(
     val legConnections = listOf(23 to 25, 25 to 27, 24 to 26, 26 to 28)
 
     Canvas(modifier = Modifier.fillMaxSize()) {
+        val drawRect = if (videoAspectRatio > 0f) {
+            computeFittedVideoRect(size.width, size.height, videoAspectRatio)
+        } else {
+            Rect(0f, 0f, size.width, size.height)
+        }
+
+        fun mapPoint(idx: Int): Offset? {
+            if (idx !in landmarks.indices) return null
+            val lm = landmarks[idx]
+            val nx = lm.x().coerceIn(0f, 1f)
+            val ny = lm.y().coerceIn(0f, 1f)
+            return Offset(
+                x = drawRect.left + nx * drawRect.width,
+                y = drawRect.top + ny * drawRect.height
+            )
+        }
+
         val baseColor = if (hasAlert) AlertOrange else NeonGreen
 
         fun drawSegmentList(pairs: List<Pair<Int, Int>>, highlight: Boolean) {
             val segColor = if (highlight) NeonCyan else baseColor
-            val width = if (highlight) 13f else 9f
+            val width = if (highlight) 7f else 5f
             pairs.forEach { (startIdx, endIdx) ->
-                if (startIdx < landmarks.size && endIdx < landmarks.size) {
-                    val start = Offset(landmarks[startIdx].x() * size.width, landmarks[startIdx].y() * size.height)
-                    val end = Offset(landmarks[endIdx].x() * size.width, landmarks[endIdx].y() * size.height)
-                    drawLine(color = segColor, start = start, end = end, strokeWidth = width, cap = StrokeCap.Round)
+                val start = mapPoint(startIdx)
+                val end = mapPoint(endIdx)
+                if (start != null && end != null) {
+                    drawLine(
+                        color = segColor,
+                        start = start,
+                        end = end,
+                        strokeWidth = width,
+                        cap = StrokeCap.Round
+                    )
                 }
             }
         }
@@ -2104,15 +2149,54 @@ fun GroundstrokeStickOverlay(
         drawSegmentList(legConnections, focusPart == BodyFocusPart.LEGS)
 
         listOf(11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28).forEach { idx ->
-            if (idx < landmarks.size) {
+            val pt = mapPoint(idx)
+            if (pt != null) {
                 drawCircle(
                     color = Color.White,
-                    radius = 10f,
-                    center = Offset(landmarks[idx].x() * size.width, landmarks[idx].y() * size.height)
+                    radius = 5.5f,
+                    center = pt
                 )
             }
         }
     }
+}
+
+private fun interpolatePoseFrame(
+    frames: List<TrackedPoseFrame>,
+    posMs: Long
+): TrackedPoseFrame? {
+    if (frames.isEmpty()) return null
+    if (frames.size == 1 || posMs <= frames.first().timestampMs) return frames.first()
+    if (posMs >= frames.last().timestampMs) return frames.last()
+
+    var nextIdx = frames.indexOfFirst { it.timestampMs >= posMs }
+    if (nextIdx <= 0) return frames.first()
+    val prev = frames[nextIdx - 1]
+    val next = frames[nextIdx]
+    val span = (next.timestampMs - prev.timestampMs).coerceAtLeast(1L)
+    val t = ((posMs - prev.timestampMs).toFloat() / span.toFloat()).coerceIn(0f, 1f)
+
+    if (prev.landmarks.size != next.landmarks.size) {
+        return if (t < 0.5f) prev else next
+    }
+
+    val blendedLandmarks = prev.landmarks.zip(next.landmarks).map { (a, b) ->
+        NormalizedLandmark.create(
+            a.x() + (b.x() - a.x()) * t,
+            a.y() + (b.y() - a.y()) * t,
+            a.z() + (b.z() - a.z()) * t
+        )
+    }
+
+    return TrackedPoseFrame(
+        timestampMs = posMs,
+        landmarks = blendedLandmarks,
+        kneeAngle = (prev.kneeAngle + (next.kneeAngle - prev.kneeAngle) * t).roundToInt(),
+        elbowAngle = (prev.elbowAngle + (next.elbowAngle - prev.elbowAngle) * t).roundToInt(),
+        torsoAngle = (prev.torsoAngle + (next.torsoAngle - prev.torsoAngle) * t).roundToInt(),
+        formScore = (prev.formScore + (next.formScore - prev.formScore) * t).roundToInt(),
+        alert = if (t < 0.5f) prev.alert else next.alert
+    )
 }
 
 @Composable
@@ -2131,6 +2215,7 @@ fun RallyAnalysisReplayScreen(
     var playbackSpeed by remember { mutableFloatStateOf(0.5f) }
     var sliderPosition by remember { mutableFloatStateOf(0f) }
     var videoDuration by remember { mutableLongStateOf(1L) }
+    var videoAspectRatio by remember { mutableFloatStateOf(0f) }
 
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
@@ -2142,23 +2227,36 @@ fun RallyAnalysisReplayScreen(
         }
     }
 
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val rot = videoSize.unappliedRotationDegrees
+                    val rawRatio = videoSize.width.toFloat() / videoSize.height.toFloat()
+                    videoAspectRatio = if (rot == 90 || rot == 270) 1f / rawRatio else rawRatio
+                }
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose {
+            exoPlayer.removeListener(listener)
+            exoPlayer.release()
+        }
+    }
+
     LaunchedEffect(exoPlayer) {
         while (true) {
             if (exoPlayer.duration > 0) {
                 videoDuration = exoPlayer.duration
                 sliderPosition = exoPlayer.currentPosition.toFloat() / videoDuration
             }
-            delay(50L)
+            delay(40L)
         }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { exoPlayer.release() }
     }
 
     val currentPosMs = (sliderPosition * videoDuration).toLong()
     val activePoseFrame = remember(summary.trackedFrames, currentPosMs) {
-        summary.trackedFrames.minByOrNull { abs(it.timestampMs - currentPosMs) }
+        interpolatePoseFrame(summary.trackedFrames, currentPosMs)
     }
 
     val activeCheckpoint = summary.checkpoints.getOrElse(selectedCheckpointIndex) {
@@ -2169,6 +2267,10 @@ fun RallyAnalysisReplayScreen(
         BodyFocusPart.ARMS -> summary.armsBreakdown
         BodyFocusPart.BODY -> summary.bodyBreakdown
         BodyFocusPart.LEGS -> summary.legsBreakdown
+    }
+
+    val shortShotLabel = remember(shotTitle) {
+        shotTitle.split(" ").take(2).joinToString(" ")
     }
 
     Box(
@@ -2204,10 +2306,10 @@ fun RallyAnalysisReplayScreen(
                                 text = "Main",
                                 color = NeonGreen,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                             )
                         }
 
@@ -2219,14 +2321,14 @@ fun RallyAnalysisReplayScreen(
                                 .clickable { onClose() }
                         ) {
                             Text(
-                                text = "$shotTitle ${summary.avgFormScore}%",
+                                text = "$shortShotLabel ${summary.avgFormScore}%",
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 textAlign = TextAlign.Center,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
                             )
                         }
 
@@ -2242,7 +2344,7 @@ fun RallyAnalysisReplayScreen(
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                             )
                         }
 
@@ -2261,10 +2363,10 @@ fun RallyAnalysisReplayScreen(
                                 text = "Save",
                                 color = Color.Black,
                                 fontWeight = FontWeight.ExtraBold,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                             )
                         }
                     }
@@ -2284,7 +2386,7 @@ fun RallyAnalysisReplayScreen(
                                 onClick = { selectedFocusPart = part },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(42.dp),
+                                    .height(40.dp),
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = if (selected) activeColor else DarkCardBg,
@@ -2342,7 +2444,8 @@ fun RallyAnalysisReplayScreen(
                 GroundstrokeStickOverlay(
                     landmarks = activePoseFrame?.landmarks.orEmpty(),
                     hasAlert = activePoseFrame?.alert != null,
-                    focusPart = selectedFocusPart
+                    focusPart = selectedFocusPart,
+                    videoAspectRatio = videoAspectRatio
                 )
             }
 
@@ -2356,7 +2459,7 @@ fun RallyAnalysisReplayScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2366,22 +2469,22 @@ fun RallyAnalysisReplayScreen(
                             Text(
                                 text = "Joint Ref • Tip ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
                                 color = Color.LightGray,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
                                 text = "${summary.cleanReps}/${summary.totalReps} Clean • ${summary.durationSeconds}s",
                                 color = NeonGreen,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             summary.checkpoints.forEachIndexed { index, cp ->
                                 val selected = index == selectedCheckpointIndex
@@ -2406,39 +2509,46 @@ fun RallyAnalysisReplayScreen(
                                     Text(
                                         text = cp.tabLabel,
                                         color = if (selected) Color.Black else Color.White,
-                                        fontSize = 12.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         textAlign = TextAlign.Center,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 9.dp)
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
                                     )
                                 }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
                             color = Color(0xFF10231F)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .background(NeonCyan, CircleShape)
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(NeonCyan, CircleShape)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = activeCheckpoint.detail,
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        lineHeight = 18.sp
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "$partSummaryText  ${activeCheckpoint.detail}",
-                                    color = Color.White,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp
+                                    text = "$partSummaryText  ${summary.feedbackDetail}",
+                                    color = Color.LightGray,
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp
                                 )
                             }
                         }
@@ -2458,7 +2568,7 @@ fun RallyAnalysisReplayScreen(
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             listOf(0.25f to "0.25x", 0.5f to "0.5x", 1.0f to "1.0x").forEach { (speed, label) ->
                                 val selected = abs(playbackSpeed - speed) < 0.01f
@@ -2470,7 +2580,8 @@ fun RallyAnalysisReplayScreen(
                                     },
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(42.dp),
+                                        .height(40.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = if (selected) NeonGreen else DarkCardBg,
@@ -2481,7 +2592,7 @@ fun RallyAnalysisReplayScreen(
                                     Text(
                                         text = label,
                                         fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 14.sp,
+                                        fontSize = 13.sp,
                                         maxLines = 1,
                                         softWrap = false
                                     )
