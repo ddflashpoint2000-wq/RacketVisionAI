@@ -57,7 +57,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.exoplayer.ExoPlayer
@@ -544,7 +543,6 @@ private fun CourtBackdrop(content: @Composable BoxScope.() -> Unit) {
             val h = size.height
             val lineColor = NeonGreen.copy(alpha = 0.14f)
 
-            // Subtle court perspective lines matching the reference screens
             drawLine(lineColor, Offset(w * 0.12f, h * 0.68f), Offset(w * 0.88f, h * 0.68f), 2f)
             drawLine(lineColor, Offset(w * 0.22f, h * 0.78f), Offset(w * 0.78f, h * 0.78f), 2f)
             drawLine(lineColor, Offset(w * 0.30f, h * 0.90f), Offset(w * 0.70f, h * 0.90f), 2f)
@@ -1008,7 +1006,7 @@ fun GroundstrokeCameraScreen(
     onBackToShots: () -> Unit
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
+    val activity = context as ComponentActivity
 
     var metrics by remember { mutableStateOf(GroundstrokeMetrics()) }
     var showGhostPro by remember { mutableStateOf(true) }
@@ -1134,7 +1132,7 @@ fun GroundstrokeCameraScreen(
 
                     cameraProvider.unbindAll()
                     cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
+                        activity,
                         CameraSelector.DEFAULT_BACK_CAMERA,
                         preview,
                         videoCapture,
@@ -1175,7 +1173,6 @@ fun GroundstrokeCameraScreen(
                     Text("← Shots", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
 
-                // 1-minute rally countdown pill
                 Surface(
                     shape = CircleShape,
                     color = if (isRecording) Color(0xCCFF3B30) else DarkPillBg
