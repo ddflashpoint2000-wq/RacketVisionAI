@@ -3,6 +3,7 @@ package com.example.racketvisionai
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
@@ -49,7 +50,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -214,8 +214,7 @@ data class GroundstrokeMetrics(
     val formScore: Int = 0,
     val cleanReps: Int = 0,
     val totalReps: Int = 0,
-    val habitAlert: String? = null,
-    val coachingTip: String = "Get ready in your rally stance"
+    val habitAlert: String? = null
 )
 
 data class RallySample(
@@ -316,7 +315,6 @@ class GroundstrokeAnalyzer(
     var currentShot: String = "TOPSPIN FOREHAND"
     var backhandStyle: BackhandStyle = BackhandStyle.ONE_HANDED
     var isLeftHanded: Boolean = false
-    var aiMode: AiMode = AiMode.OFFLINE
     var isFrontCamera: Boolean = false
 
     private var cleanRepCount = 0
@@ -394,9 +392,7 @@ class GroundstrokeAnalyzer(
 
         val now = SystemClock.uptimeMillis()
         var habitWarning: String? = null
-        var tip = ""
         var score = 80
-        val modeTag = if (aiMode == AiMode.ONLINE) "[Online AI • $currentShot]" else "[Offline AI • $currentShot]"
 
         when (currentSport) {
             RacketSport.TENNIS -> {
@@ -406,12 +402,6 @@ class GroundstrokeAnalyzer(
 
                 if (kneeAngle > 148) {
                     habitWarning = "Stiff Knees — Load Legs!"
-                    val diff = kneeAngle - 120
-                    tip = "$modeTag Bend knees ${diff}° deeper for heavy topspin power"
-                } else if (elbowAngle < 105) {
-                    tip = "$modeTag Extend hitting arm out in front of your front hip at contact"
-                } else {
-                    tip = "$modeTag Great Tennis unit turn! Low-to-high brush through the ball"
                 }
             }
 
@@ -422,11 +412,6 @@ class GroundstrokeAnalyzer(
 
                 if (isOverSwinging) {
                     habitWarning = "TENNIS BACKSWING ALERT!"
-                    tip = "$modeTag Keep paddle in front of your torso — shorten swing for glass rebounds"
-                } else if (kneeAngle > 142) {
-                    tip = "$modeTag Get lower in your knees for low padel wall bounces"
-                } else {
-                    tip = "$modeTag Compact Padel ready stance! Clean block and control in front"
                 }
             }
 
@@ -437,11 +422,6 @@ class GroundstrokeAnalyzer(
 
                 if (isBigSwing) {
                     habitWarning = "BIG SWING / WRIST FLICK ALERT!"
-                    tip = "$modeTag Lock your wrist and lift softly from the shoulder at the kitchen line"
-                } else if (kneeAngle > 138) {
-                    tip = "$modeTag Drop hips lower at the Non-Volley Zone for fast hands"
-                } else {
-                    tip = "$modeTag Textbook Pickleball dink posture! Soft hands and low centre of gravity"
                 }
             }
         }
@@ -465,8 +445,7 @@ class GroundstrokeAnalyzer(
             formScore = score,
             cleanReps = cleanRepCount,
             totalReps = totalRepCount,
-            habitAlert = habitWarning,
-            coachingTip = tip
+            habitAlert = habitWarning
         )
 
         mainHandler.post {
@@ -620,7 +599,7 @@ fun RacketVisionApp() {
 }
 
 // ==========================================
-// 3. PRE-RECORDING SCREENS (HAND/AI, SPORT, STROKE, SHOT, BRIEF)
+// 3. PRE-RECORDING SCREENS
 // ==========================================
 
 @Composable
@@ -1290,7 +1269,7 @@ private fun ShotInfoBriefScreen(
 }
 
 // ==========================================
-// 4. 6s PRE-COUNTDOWN + 60s RALLY CAMERA
+// 4. 6s PRE-COUNTDOWN + 60s RALLY CAMERA + IMPORT
 // ==========================================
 
 @Composable
@@ -1311,7 +1290,6 @@ fun GroundstrokeCameraScreen(
     var isFrontCamera by remember { mutableStateOf(false) }
     var orientation by remember { mutableStateOf(FilmingOrientation.VERTICAL) }
 
-    // 5-7s pre-screen countdown (6s) before 60s recording begins
     var isPreCountdown by remember { mutableStateOf(true) }
     var prepSecondsRemaining by remember { mutableIntStateOf(PRE_RALLY_SECONDS) }
 
@@ -1324,6 +1302,29 @@ fun GroundstrokeCameraScreen(
     var savedReplayUri by remember { mutableStateOf<Uri?>(null) }
     var lastRallySummary by remember { mutableStateOf<RallySummary?>(null) }
 
+    val importVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { pickedUri: Uri? ->
+        if (pickedUri != null) {
+            isPreCountdown = false
+            if (isRecording) {
+                activeRecording?.stop()
+                activeRecording = null
+                isRecording = false
+            }
+            lastRallySummary = buildRallySummary(
+                samples = rallySamples.toList(),
+                finalMetrics = metrics,
+                elapsedSeconds = RALLY_DURATION_SECONDS,
+                sport = selectedSport,
+                stroke = selectedStroke,
+                shot = selectedShot,
+                aiMode = aiMode
+            )
+            savedReplayUri = pickedUri
+        }
+    }
+
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val analyzer = remember {
         GroundstrokeAnalyzer(context) { newMetrics ->
@@ -1331,13 +1332,12 @@ fun GroundstrokeCameraScreen(
         }
     }
 
-    LaunchedEffect(selectedSport, selectedStroke, selectedShot, backhandStyle, isLeftHanded, aiMode, isFrontCamera) {
+    LaunchedEffect(selectedSport, selectedStroke, selectedShot, backhandStyle, isLeftHanded, isFrontCamera) {
         analyzer.currentSport = selectedSport
         analyzer.currentStroke = selectedStroke
         analyzer.currentShot = selectedShot
         analyzer.backhandStyle = backhandStyle
         analyzer.isLeftHanded = isLeftHanded
-        analyzer.aiMode = aiMode
         analyzer.isFrontCamera = isFrontCamera
     }
 
@@ -1388,7 +1388,6 @@ fun GroundstrokeCameraScreen(
         isRecording = false
     }
 
-    // 5-7 second pre-screen countdown before 60s recording starts
     LaunchedEffect(isPreCountdown, videoCapture) {
         if (isPreCountdown) {
             prepSecondsRemaining = PRE_RALLY_SECONDS
@@ -1445,7 +1444,7 @@ fun GroundstrokeCameraScreen(
             videoUri = savedReplayUri!!,
             shotTitle = selectedShot,
             summary = lastRallySummary ?: buildRallySummary(
-                samples = emptyList(),
+                samples = rallySamples.toList(),
                 finalMetrics = metrics,
                 elapsedSeconds = RALLY_DURATION_SECONDS,
                 sport = selectedSport,
@@ -1473,6 +1472,7 @@ fun GroundstrokeCameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
+        // Camera viewfinder: full-bleed Vertical vs 16:9 Horizontal box
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -1531,12 +1531,13 @@ fun GroundstrokeCameraScreen(
             GroundstrokeStickOverlay(metrics)
         }
 
-        // Top HUD
+        // Top HUD split into two rows so no pill clips on narrow screens
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(top = 8.dp, start = 12.dp, end = 12.dp)
+                .padding(top = 8.dp, start = 12.dp, end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1559,7 +1560,7 @@ fun GroundstrokeCameraScreen(
                         fontSize = 13.sp,
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                     )
                 }
 
@@ -1585,6 +1586,46 @@ fun GroundstrokeCameraScreen(
                     )
                 }
 
+                Surface(
+                    shape = CircleShape,
+                    color = DarkPillBg,
+                    modifier = Modifier.clickable {
+                        if (!isRecording) {
+                            importVideoLauncher.launch("video/*")
+                        }
+                    }
+                ) {
+                    Text(
+                        text = "Import",
+                        color = NeonCyan,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${selectedSport.upperLabel} • $selectedShot",
+                    color = NeonGreen,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                        .background(Color(0x99000000), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                )
+
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Surface(
                         shape = CircleShape,
@@ -1598,13 +1639,13 @@ fun GroundstrokeCameraScreen(
                             fontSize = 12.sp,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         )
                     }
 
                     Surface(
                         shape = CircleShape,
-                        color = DarkPillBg,
+                        color = if (orientation == FilmingOrientation.HORIZONTAL) NeonGreen else DarkPillBg,
                         modifier = Modifier.clickable {
                             orientation = if (orientation == FilmingOrientation.VERTICAL) {
                                 FilmingOrientation.HORIZONTAL
@@ -1615,49 +1656,19 @@ fun GroundstrokeCameraScreen(
                     ) {
                         Text(
                             text = if (orientation == FilmingOrientation.VERTICAL) "Vert" else "Horiz",
-                            color = NeonGreen,
+                            color = if (orientation == FilmingOrientation.HORIZONTAL) Color.Black else NeonGreen,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         )
                     }
                 }
             }
-
-            Text(
-                text = "${selectedSport.upperLabel} • $selectedShot • ${aiMode.shortLabel}",
-                color = NeonGreen,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .padding(top = 6.dp)
-                    .background(Color(0x99000000), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            )
-
-            metrics.habitAlert?.let { alertMsg ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp)
-                        .background(Color(0xDDFF3B30), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
-                ) {
-                    Text(
-                        text = alertMsg,
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp
-                    )
-                }
-            }
         }
 
-        // 5-7s Pre-screen overlay before 60s recording begins
+        // 5-7s Pre-screen countdown before 60s recording begins
         if (isPreCountdown) {
             Column(
                 modifier = Modifier
@@ -1699,64 +1710,34 @@ fun GroundstrokeCameraScreen(
             }
         }
 
-        // Bottom HUD
-        Column(
+        // Clean bottom record/stop trigger (feedback appears after video analysis)
+        Button(
+            onClick = {
+                if (isRecording) {
+                    finishRallyRecording()
+                } else {
+                    isPreCountdown = false
+                    startSixtySecondRally()
+                }
+            },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (isRecording) Color.Red else NeonGreen
+            ),
+            shape = CircleShape,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .padding(bottom = 24.dp)
+                .height(52.dp)
         ) {
-            Button(
-                onClick = {
-                    if (isRecording) {
-                        finishRallyRecording()
-                    } else {
-                        isPreCountdown = false
-                        startSixtySecondRally()
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isRecording) Color.Red else NeonGreen
-                ),
-                shape = CircleShape,
-                modifier = Modifier.padding(bottom = 10.dp)
-            ) {
-                Text(
-                    text = if (isRecording) "STOP & ANALYZE RALLY" else "START 60s RALLY",
-                    color = if (isRecording) Color.White else Color.Black,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xCC121A1E))
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        SportMetricGauge("Form Score", "${metrics.formScore}%", NeonGreen, Modifier.weight(1f))
-                        SportMetricGauge("Clean Reps", "${metrics.cleanReps}/${metrics.totalReps}", NeonCyan, Modifier.weight(1f))
-                        SportMetricGauge("Knee Load", "${metrics.kneeBendAngle}°", NeonCyan, Modifier.weight(1f))
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Text(
-                        text = metrics.coachingTip,
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        lineHeight = 19.sp
-                    )
-                }
-            }
+            Text(
+                text = if (isRecording) "STOP & ANALYZE RALLY" else "START 60s RALLY",
+                color = if (isRecording) Color.White else Color.Black,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 10.dp)
+            )
         }
     }
 }
@@ -1795,43 +1776,6 @@ fun GroundstrokeStickOverlay(metrics: GroundstrokeMetrics) {
                 )
             }
         }
-    }
-}
-
-@Composable
-fun SportMetricGauge(label: String, value: String, ringColor: Color, modifier: Modifier = Modifier) {
-    Column(
-        modifier = modifier.padding(horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(76.dp)) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawArc(
-                    color = ringColor.copy(alpha = 0.25f),
-                    startAngle = 0f, sweepAngle = 360f, useCenter = false,
-                    style = Stroke(width = 7.dp.toPx())
-                )
-                drawArc(
-                    color = ringColor,
-                    startAngle = -90f, sweepAngle = 285f, useCenter = false,
-                    style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
-                )
-            }
-            Text(
-                text = value,
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp,
-                maxLines = 1
-            )
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = label,
-            color = Color.LightGray,
-            fontSize = 11.sp,
-            maxLines = 1
-        )
     }
 }
 
@@ -1894,7 +1838,6 @@ fun RallyAnalysisReplayScreen(
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Top bar + layer filter pills (matching analysis layout)
             if (!hideUi) {
                 Column(
                     modifier = Modifier
@@ -1964,7 +1907,7 @@ fun RallyAnalysisReplayScreen(
                             modifier = Modifier.clickable {
                                 Toast.makeText(
                                     context,
-                                    "Rally saved to gallery (${summary.avgFormScore}% avg)",
+                                    "Rally saved (${summary.avgFormScore}% avg)",
                                     Toast.LENGTH_SHORT
                                 ).show()
                             }
@@ -2054,7 +1997,6 @@ fun RallyAnalysisReplayScreen(
                 }
             }
 
-            // Video + optional Arm Arc / Ball / Legs markers
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2120,7 +2062,6 @@ fun RallyAnalysisReplayScreen(
                 }
             }
 
-            // Bottom analysis coaching panel (Tip 1/3..3/3, scrubber, speed pills, rally summary)
             if (!hideUi) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
