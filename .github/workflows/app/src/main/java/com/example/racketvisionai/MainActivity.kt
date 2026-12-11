@@ -1173,7 +1173,6 @@ fun GroundstrokeCameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Camera viewfinder: full-bleed for Vertical, 16:9 letterboxed box for Horizontal
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -1187,51 +1186,51 @@ fun GroundstrokeCameraScreen(
                     }
                 )
         ) {
-            AndroidView(
-                key = "$isFrontCamera-$orientation",
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    val previewView = PreviewView(ctx).apply {
-                        scaleType = PreviewView.ScaleType.FILL_CENTER
-                    }
-                    val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                    cameraProviderFuture.addListener({
-                        val cameraProvider = cameraProviderFuture.get()
-                        val preview = Preview.Builder().build().also {
-                            it.setSurfaceProvider(previewView.surfaceProvider)
+            key("$isFrontCamera-$orientation") {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        val previewView = PreviewView(ctx).apply {
+                            scaleType = PreviewView.ScaleType.FILL_CENTER
                         }
-
-                        val recorder = Recorder.Builder()
-                            .setQualitySelector(QualitySelector.from(Quality.FHD))
-                            .build()
-                        videoCapture = VideoCapture.withOutput(recorder)
-
-                        val imageAnalysis = ImageAnalysis.Builder()
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .build()
-                            .also {
-                                it.setAnalyzer(analysisExecutor) { proxy ->
-                                    analyzer.analyzeFrame(proxy)
-                                }
+                        val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+                        cameraProviderFuture.addListener({
+                            val cameraProvider = cameraProviderFuture.get()
+                            val preview = Preview.Builder().build().also {
+                                it.setSurfaceProvider(previewView.surfaceProvider)
                             }
 
-                        cameraProvider.unbindAll()
-                        cameraProvider.bindToLifecycle(
-                            activity,
-                            cameraSelector,
-                            preview,
-                            videoCapture,
-                            imageAnalysis
-                        )
-                    }, ContextCompat.getMainExecutor(ctx))
-                    previewView
-                }
-            )
+                            val recorder = Recorder.Builder()
+                                .setQualitySelector(QualitySelector.from(Quality.FHD))
+                                .build()
+                            videoCapture = VideoCapture.withOutput(recorder)
+
+                            val imageAnalysis = ImageAnalysis.Builder()
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .build()
+                                .also {
+                                    it.setAnalyzer(analysisExecutor) { proxy ->
+                                        analyzer.analyzeFrame(proxy)
+                                    }
+                                }
+
+                            cameraProvider.unbindAll()
+                            cameraProvider.bindToLifecycle(
+                                activity,
+                                cameraSelector,
+                                preview,
+                                videoCapture,
+                                imageAnalysis
+                            )
+                        }, ContextCompat.getMainExecutor(ctx))
+                        previewView
+                    }
+                )
+            }
 
             GroundstrokeStickOverlay(metrics)
         }
 
-        // Top HUD: back button, 60s countdown, camera flip, and vertical/horizontal toggle
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1351,7 +1350,6 @@ fun GroundstrokeCameraScreen(
             }
         }
 
-        // Bottom HUD: record button + live telemetry card
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
