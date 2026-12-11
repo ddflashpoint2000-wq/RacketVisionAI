@@ -8,6 +8,8 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.ViewGroup
@@ -16,31 +18,46 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.*
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.*
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.exoplayer.ExoPlayer
@@ -56,16 +73,80 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 // ==========================================
-// 1. SPORT MODES & BIOMECHANICS ENGINE
+// 1. NAVIGATION, SPORT MODES & BIOMECHANICS
 // ==========================================
 
-enum class RacketSport(val label: String) {
-    TENNIS("Tennis"),
-    PADEL("Padel"),
-    PICKLEBALL("Pickleball")
+private const val RALLY_DURATION_SECONDS = 60
+
+private val NeonGreen = Color(0xFF00E676)
+private val NeonCyan = Color(0xFF00E5FF)
+private val AmberGold = Color(0xFFFFC107)
+private val DarkCardBg = Color(0xE60B1412)
+private val DarkPillBg = Color(0xCC101C19)
+
+enum class AppRoute {
+    START,
+    SELECT_SPORT,
+    SELECT_STROKE,
+    SELECT_SHOT,
+    CAMERA_RALLY
+}
+
+enum class RacketSport(val label: String, val upperLabel: String) {
+    TENNIS("Tennis", "TENNIS"),
+    PADEL("Padel", "PADEL"),
+    PICKLEBALL("Pickleball", "PICKLEBALL")
+}
+
+enum class StrokeType(val label: String, val upperLabel: String) {
+    SERVE("Serve", "SERVE"),
+    VOLLEY("Volley", "VOLLEY"),
+    FOREHAND("Forehand", "FOREHAND"),
+    BACKHAND("Backhand", "BACKHAND")
+}
+
+enum class BackhandStyle(val shortCode: String, val label: String) {
+    ONE_HANDED("1H", "Backhand: 1H"),
+    TWO_HANDED("2H", "Backhand: 2H")
+}
+
+fun shotsFor(sport: RacketSport, stroke: StrokeType, backhandStyle: BackhandStyle): List<String> {
+    return when (sport) {
+        RacketSport.TENNIS -> when (stroke) {
+            StrokeType.SERVE -> listOf("FLAT SERVE", "SLICE SERVE", "KICK SERVE")
+            StrokeType.VOLLEY -> listOf("FOREHAND VOLLEY", "BACKHAND VOLLEY", "DROP VOLLEY")
+            StrokeType.FOREHAND -> listOf("TOPSPIN FOREHAND", "FLAT FOREHAND", "INSIDE-OUT FOREHAND")
+            StrokeType.BACKHAND -> listOf(
+                "TOPSPIN ${backhandStyle.shortCode}",
+                "SLICE ${backhandStyle.shortCode}",
+                "FLAT ${backhandStyle.shortCode}"
+            )
+        }
+        RacketSport.PADEL -> when (stroke) {
+            StrokeType.SERVE -> listOf("UNDERARM SERVE", "SLICE SERVE", "DEEP WALL SERVE")
+            StrokeType.VOLLEY -> listOf("BLOCK VOLLEY", "AGGRESSIVE VOLLEY", "WALL REBOUND")
+            StrokeType.FOREHAND -> listOf("CONTROL FOREHAND", "BAJADA / TOPSPIN", "CHIOUITA")
+            StrokeType.BACKHAND -> listOf(
+                "CONTROL ${backhandStyle.shortCode}",
+                "GLASS DEFENSE ${backhandStyle.shortCode}",
+                "SLICE ${backhandStyle.shortCode}"
+            )
+        }
+        RacketSport.PICKLEBALL -> when (stroke) {
+            StrokeType.SERVE -> listOf("DEEP DRIVE SERVE", "TOPSPIN SERVE", "DROP SERVE")
+            StrokeType.VOLLEY -> listOf("PUNCH VOLLEY", "BLOCK AT KITCHEN", "SPEED-UP")
+            StrokeType.FOREHAND -> listOf("SOFT DINK", "THIRD-SHOT DROP", "DRIVE FOREHAND")
+            StrokeType.BACKHAND -> listOf(
+                "SOFT DINK ${backhandStyle.shortCode}",
+                "THIRD-SHOT DROP ${backhandStyle.shortCode}",
+                "ROLL ${backhandStyle.shortCode}"
+            )
+        }
+    }
 }
 
 data class GroundstrokeMetrics(
@@ -76,15 +157,91 @@ data class GroundstrokeMetrics(
     val cleanReps: Int = 0,
     val totalReps: Int = 0,
     val habitAlert: String? = null,
-    val coachingTip: String = "Select Tennis, Padel, or Pickleball and step into the Ghost Pro stance"
+    val coachingTip: String = "Step into the frame and start your 1-minute rally"
 )
+
+data class RallySample(
+    val elapsedSeconds: Int,
+    val formScore: Int,
+    val kneeBendAngle: Int,
+    val habitAlert: String?
+)
+
+data class RallySummary(
+    val durationSeconds: Int,
+    val avgFormScore: Int,
+    val avgKneeAngle: Int,
+    val cleanReps: Int,
+    val totalReps: Int,
+    val topAlert: String?,
+    val alertCount: Int,
+    val feedbackHeadline: String,
+    val feedbackDetail: String
+)
+
+fun buildRallySummary(
+    samples: List<RallySample>,
+    finalMetrics: GroundstrokeMetrics,
+    elapsedSeconds: Int,
+    sport: RacketSport,
+    stroke: StrokeType,
+    shot: String
+): RallySummary {
+    val safeDuration = elapsedSeconds.coerceAtLeast(1)
+    if (samples.isEmpty()) {
+        return RallySummary(
+            durationSeconds = safeDuration,
+            avgFormScore = finalMetrics.formScore,
+            avgKneeAngle = finalMetrics.kneeBendAngle,
+            cleanReps = finalMetrics.cleanReps,
+            totalReps = finalMetrics.totalReps,
+            topAlert = finalMetrics.habitAlert,
+            alertCount = if (finalMetrics.habitAlert != null) 1 else 0,
+            feedbackHeadline = "Rally Complete (${safeDuration}s)",
+            feedbackDetail = finalMetrics.coachingTip
+        )
+    }
+
+    val avgScore = samples.map { it.formScore }.average().roundToInt()
+    val avgKnee = samples.map { it.kneeBendAngle }.average().roundToInt()
+    val alerts = samples.mapNotNull { it.habitAlert }
+    val topAlertEntry = alerts.groupingBy { it }.eachCount().maxByOrNull { it.value }
+    val topAlert = topAlertEntry?.key
+    val alertCount = topAlertEntry?.value ?: 0
+
+    val detail = when {
+        topAlert != null ->
+            "In ${safeDuration}s of $sport $stroke ($shot), your main trigger was \"$topAlert\" ($alertCount frames). Avg form: $avgScore%, avg knee angle: ${avgKnee}°."
+        avgScore >= 82 ->
+            "Strong ${safeDuration}s $sport $stroke ($shot) rally! Avg form $avgScore% with consistent leg load (${avgKnee}° avg knee angle) and ${finalMetrics.cleanReps}/${finalMetrics.totalReps} clean reps."
+        else ->
+            "Solid ${safeDuration}s $sport $stroke ($shot) block (avg form $avgScore%). Focus on staying low and keeping contact out in front through fatigue."
+    }
+
+    return RallySummary(
+        durationSeconds = safeDuration,
+        avgFormScore = avgScore,
+        avgKneeAngle = avgKnee,
+        cleanReps = finalMetrics.cleanReps,
+        totalReps = finalMetrics.totalReps,
+        topAlert = topAlert,
+        alertCount = alertCount,
+        feedbackHeadline = "$sport • $shot (${safeDuration}s)",
+        feedbackDetail = detail
+    )
+}
 
 class GroundstrokeAnalyzer(
     context: Context,
     private val onResults: (GroundstrokeMetrics) -> Unit
 ) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var poseLandmarker: PoseLandmarker? = null
+
     var currentSport: RacketSport = RacketSport.TENNIS
+    var currentStroke: StrokeType = StrokeType.FOREHAND
+    var currentShot: String = "TOPSPIN FOREHAND"
+    var backhandStyle: BackhandStyle = BackhandStyle.ONE_HANDED
     var isLeftHanded: Boolean = false
 
     private var cleanRepCount = 0
@@ -109,6 +266,18 @@ class GroundstrokeAnalyzer(
             .build()
 
         poseLandmarker = PoseLandmarker.createFromOptions(context, options)
+    }
+
+    fun resetRallyStats() {
+        cleanRepCount = 0
+        totalRepCount = 0
+        wasSwinging = false
+        lastSwingTimestamp = 0L
+    }
+
+    fun close() {
+        poseLandmarker?.close()
+        poseLandmarker = null
     }
 
     fun analyzeFrame(imageProxy: ImageProxy) {
@@ -159,11 +328,11 @@ class GroundstrokeAnalyzer(
                 if (kneeAngle > 148) {
                     habitWarning = "Stiff Knees — Load Legs!"
                     val diff = kneeAngle - 120
-                    tip = "Bend knees " + diff + " deg deeper for heavy topspin power"
+                    tip = "[$currentShot] Bend knees ${diff}° deeper for heavy topspin power"
                 } else if (elbowAngle < 105) {
-                    tip = "Extend hitting arm out in front of your front hip at contact"
+                    tip = "[$currentShot] Extend hitting arm out in front of your front hip at contact"
                 } else {
-                    tip = "Great Tennis unit turn! Low-to-high brush through the ball"
+                    tip = "[$currentShot] Great Tennis unit turn! Low-to-high brush through the ball"
                 }
             }
 
@@ -174,11 +343,11 @@ class GroundstrokeAnalyzer(
 
                 if (isOverSwinging) {
                     habitWarning = "TENNIS BACKSWING ALERT!"
-                    tip = "Keep paddle in front of your torso — shorten swing for glass rebounds"
+                    tip = "[$currentShot] Keep paddle in front of your torso — shorten swing for glass rebounds"
                 } else if (kneeAngle > 142) {
-                    tip = "Get lower in your knees for low padel wall bounces"
+                    tip = "[$currentShot] Get lower in your knees for low padel wall bounces"
                 } else {
-                    tip = "Compact Padel ready stance! Clean block and control in front"
+                    tip = "[$currentShot] Compact Padel ready stance! Clean block and control in front"
                 }
             }
 
@@ -189,11 +358,11 @@ class GroundstrokeAnalyzer(
 
                 if (isBigSwing) {
                     habitWarning = "BIG SWING / WRIST FLICK ALERT!"
-                    tip = "Lock your wrist and lift softly from the shoulder at the kitchen line"
+                    tip = "[$currentShot] Lock your wrist and lift softly from the shoulder at the kitchen line"
                 } else if (kneeAngle > 138) {
-                    tip = "Drop hips lower at the Non-Volley Zone for fast hands"
+                    tip = "[$currentShot] Drop hips lower at the Non-Volley Zone for fast hands"
                 } else {
-                    tip = "Textbook Pickleball dink posture! Soft hands and low centre of gravity"
+                    tip = "[$currentShot] Textbook Pickleball dink posture! Soft hands and low centre of gravity"
                 }
             }
         }
@@ -210,18 +379,20 @@ class GroundstrokeAnalyzer(
             wasSwinging = false
         }
 
-        onResults(
-            GroundstrokeMetrics(
-                landmarks = pose,
-                kneeBendAngle = kneeAngle,
-                elbowAngle = elbowAngle,
-                formScore = score,
-                cleanReps = cleanRepCount,
-                totalReps = totalRepCount,
-                habitAlert = habitWarning,
-                coachingTip = tip
-            )
+        val emitted = GroundstrokeMetrics(
+            landmarks = pose,
+            kneeBendAngle = kneeAngle,
+            elbowAngle = elbowAngle,
+            formScore = score,
+            cleanReps = cleanRepCount,
+            totalReps = totalRepCount,
+            habitAlert = habitWarning,
+            coachingTip = tip
         )
+
+        mainHandler.post {
+            onResults(emitted)
+        }
     }
 
     private fun calculateAngle(a: NormalizedLandmark, b: NormalizedLandmark, c: NormalizedLandmark): Double {
@@ -234,7 +405,7 @@ class GroundstrokeAnalyzer(
 }
 
 // ==========================================
-// 2. MAIN ACTIVITY & PERMISSIONS
+// 2. MAIN ACTIVITY, PERMISSIONS & FLOW
 // ==========================================
 
 class MainActivity : ComponentActivity() {
@@ -252,7 +423,7 @@ fun RacketVisionApp() {
     var hasPermissions by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         )
     }
 
@@ -268,56 +439,674 @@ fun RacketVisionApp() {
         }
     }
 
-    if (hasPermissions) {
-        GroundstrokeCameraScreen()
-    } else {
+    if (!hasPermissions) {
         Box(
-            modifier = Modifier.fillMaxSize().background(Color.Black),
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
             contentAlignment = Alignment.Center
         ) {
-            Text("Please grant Camera & Mic permissions to start coaching", color = Color.White)
+            Text(
+                "Please grant Camera & Mic permissions to start RacketVision AI",
+                color = Color.White,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(24.dp)
+            )
+        }
+        return
+    }
+
+    var currentRoute by remember { mutableStateOf(AppRoute.START) }
+    var selectedSport by remember { mutableStateOf(RacketSport.TENNIS) }
+    var selectedStroke by remember { mutableStateOf(StrokeType.FOREHAND) }
+    var selectedShot by remember { mutableStateOf("TOPSPIN FOREHAND") }
+    var backhandStyle by remember { mutableStateOf(BackhandStyle.ONE_HANDED) }
+    var isLeftHanded by remember { mutableStateOf(false) }
+
+    val handLabel = if (isLeftHanded) "Left-Handed" else "Right-Handed"
+
+    when (currentRoute) {
+        AppRoute.START -> GripStyleStartScreen(
+            isLeftHanded = isLeftHanded,
+            onToggleHandedness = { isLeftHanded = !isLeftHanded },
+            onStart = { currentRoute = AppRoute.SELECT_SPORT }
+        )
+
+        AppRoute.SELECT_SPORT -> GripStyleSportScreen(
+            handLabel = handLabel,
+            onSelectSport = { sport ->
+                selectedSport = sport
+                currentRoute = AppRoute.SELECT_STROKE
+            },
+            onMainMenu = { currentRoute = AppRoute.START }
+        )
+
+        AppRoute.SELECT_STROKE -> GripStyleStrokeScreen(
+            sport = selectedSport,
+            handLabel = handLabel,
+            backhandStyle = backhandStyle,
+            onBackhandStyleChange = { backhandStyle = it },
+            onBackToSport = { currentRoute = AppRoute.SELECT_SPORT },
+            onMainMenu = { currentRoute = AppRoute.START },
+            onSelectStroke = { stroke ->
+                selectedStroke = stroke
+                val availableShots = shotsFor(selectedSport, stroke, backhandStyle)
+                selectedShot = availableShots.first()
+                currentRoute = AppRoute.SELECT_SHOT
+            }
+        )
+
+        AppRoute.SELECT_SHOT -> GripStyleShotScreen(
+            sport = selectedSport,
+            stroke = selectedStroke,
+            handLabel = handLabel,
+            shots = shotsFor(selectedSport, selectedStroke, backhandStyle),
+            onBackToStroke = { currentRoute = AppRoute.SELECT_STROKE },
+            onMainMenu = { currentRoute = AppRoute.START },
+            onSelectShotAndRecord = { shot ->
+                selectedShot = shot
+                currentRoute = AppRoute.CAMERA_RALLY
+            }
+        )
+
+        AppRoute.CAMERA_RALLY -> GroundstrokeCameraScreen(
+            selectedSport = selectedSport,
+            selectedStroke = selectedStroke,
+            selectedShot = selectedShot,
+            backhandStyle = backhandStyle,
+            isLeftHanded = isLeftHanded,
+            onBackToShots = { currentRoute = AppRoute.SELECT_SHOT }
+        )
+    }
+}
+
+// ==========================================
+// 3. GRIP-STYLE PRE-RECORDING SCREENS
+// ==========================================
+
+@Composable
+private fun CourtBackdrop(content: @Composable BoxScope.() -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFF040A08),
+                        Color(0xFF071A15),
+                        Color(0xFF040908)
+                    )
+                )
+            )
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val lineColor = NeonGreen.copy(alpha = 0.14f)
+
+            // Subtle court perspective lines matching the reference screens
+            drawLine(lineColor, Offset(w * 0.12f, h * 0.68f), Offset(w * 0.88f, h * 0.68f), 2f)
+            drawLine(lineColor, Offset(w * 0.22f, h * 0.78f), Offset(w * 0.78f, h * 0.78f), 2f)
+            drawLine(lineColor, Offset(w * 0.30f, h * 0.90f), Offset(w * 0.70f, h * 0.90f), 2f)
+            drawLine(lineColor, Offset(w * 0.50f, h * 0.68f), Offset(w * 0.50f, h * 0.90f), 2f)
+            drawLine(lineColor, Offset(w * 0.32f, h * 0.68f), Offset(w * 0.22f, h * 0.90f), 2f)
+            drawLine(lineColor, Offset(w * 0.68f, h * 0.68f), Offset(w * 0.78f, h * 0.90f), 2f)
+        }
+        content()
+    }
+}
+
+@Composable
+private fun GripStyleStartScreen(
+    isLeftHanded: Boolean,
+    onToggleHandedness: () -> Unit,
+    onStart: () -> Unit
+) {
+    CourtBackdrop {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Text(
+                text = "RacketVision AI",
+                color = NeonGreen,
+                fontSize = 38.sp,
+                fontWeight = FontWeight.ExtraBold,
+                textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "Tennis • Padel • Pickleball",
+                color = Color.White,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = "60s Rally Telemetry & Form Coach",
+                color = Color.White.copy(alpha = 0.85f),
+                fontSize = 16.sp,
+                textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(22.dp))
+
+            FilterChip(
+                selected = isLeftHanded,
+                onClick = onToggleHandedness,
+                label = {
+                    Text(
+                        text = if (isLeftHanded) "Stance: Left-Handed (Tap to switch)" else "Stance: Right-Handed (Tap to switch)",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = DarkPillBg,
+                    selectedContainerColor = Color(0xFF122C24)
+                ),
+                border = FilterChipDefaults.filterChipBorder(
+                    enabled = true,
+                    selected = isLeftHanded,
+                    borderColor = NeonGreen.copy(alpha = 0.5f),
+                    selectedBorderColor = NeonGreen
+                )
+            )
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            OutlinedButton(
+                onClick = onStart,
+                shape = CircleShape,
+                border = BorderStroke(1.5.dp, NeonGreen),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = Color(0x660B1D17),
+                    contentColor = NeonGreen
+                ),
+                contentPadding = PaddingValues(horizontal = 32.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = "START  →",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GripStyleSportScreen(
+    handLabel: String,
+    onSelectSport: (RacketSport) -> Unit,
+    onMainMenu: () -> Unit
+) {
+    CourtBackdrop {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "RacketVision AI",
+                    color = NeonGreen,
+                    fontSize = 36.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "$handLabel • Select\nSport",
+                    color = Color.White,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    lineHeight = 28.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                RacketSport.entries.forEach { sport ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectSport(sport) },
+                        shape = RoundedCornerShape(24.dp),
+                        color = DarkCardBg,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 24.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = sport.upperLabel,
+                                color = Color.White,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = "→",
+                                color = NeonCyan,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onMainMenu,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = DarkPillBg,
+                    contentColor = Color.White
+                ),
+                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp)
+            ) {
+                Text("← Main Menu", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GripStyleStrokeScreen(
+    sport: RacketSport,
+    handLabel: String,
+    backhandStyle: BackhandStyle,
+    onBackhandStyleChange: (BackhandStyle) -> Unit,
+    onBackToSport: () -> Unit,
+    onMainMenu: () -> Unit,
+    onSelectStroke: (StrokeType) -> Unit
+) {
+    CourtBackdrop {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    OutlinedButton(
+                        onClick = onBackToSport,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DarkPillBg,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("← Sport", fontSize = 14.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = onMainMenu,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DarkPillBg,
+                            contentColor = NeonGreen
+                        )
+                    ) {
+                        Text("Main Menu", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Text(
+                    text = sport.upperLabel,
+                    color = NeonGreen,
+                    fontSize = 32.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "$handLabel • Select\nStroke",
+                    color = Color.White,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                    lineHeight = 27.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                StrokeType.entries.forEach { stroke ->
+                    val title = if (stroke == StrokeType.BACKHAND) {
+                        "BACKHAND (${backhandStyle.shortCode})"
+                    } else {
+                        stroke.upperLabel
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectStroke(stroke) },
+                        shape = RoundedCornerShape(22.dp),
+                        color = DarkCardBg,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 22.dp, vertical = 20.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = title,
+                                color = Color.White,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = "Shots →",
+                                color = NeonCyan,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                BackhandStyle.entries.forEach { style ->
+                    val selected = backhandStyle == style
+                    Button(
+                        onClick = { onBackhandStyleChange(style) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (selected) AmberGold else DarkPillBg,
+                            contentColor = if (selected) Color.Black else Color.White
+                        )
+                    ) {
+                        Text(
+                            text = style.label,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GripStyleShotScreen(
+    sport: RacketSport,
+    stroke: StrokeType,
+    handLabel: String,
+    shots: List<String>,
+    onBackToStroke: () -> Unit,
+    onMainMenu: () -> Unit,
+    onSelectShotAndRecord: (String) -> Unit
+) {
+    CourtBackdrop {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    OutlinedButton(
+                        onClick = onBackToStroke,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DarkPillBg,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("← Stroke", fontSize = 14.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = onMainMenu,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DarkPillBg,
+                            contentColor = NeonGreen
+                        )
+                    ) {
+                        Text("Main Menu", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Text(
+                    text = "${sport.upperLabel} • ${stroke.label}",
+                    color = NeonGreen,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "$handLabel • Select Shot (60s Rally)",
+                    color = Color.White,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                shots.forEach { shotName ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectShotAndRecord(shotName) },
+                        shape = RoundedCornerShape(22.dp),
+                        color = DarkCardBg,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 22.dp, vertical = 20.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = shotName,
+                                color = Color.White,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "60s Rally →",
+                                color = NeonGreen,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 }
 
 // ==========================================
-// 3. LIVE CAMERA + 3-SPORT SELECTOR + REPLAY
+// 4. 1-MINUTE RALLY CAMERA + REPLAY FEEDBACK
 // ==========================================
 
 @Composable
-fun GroundstrokeCameraScreen() {
+fun GroundstrokeCameraScreen(
+    selectedSport: RacketSport,
+    selectedStroke: StrokeType,
+    selectedShot: String,
+    backhandStyle: BackhandStyle,
+    isLeftHanded: Boolean,
+    onBackToShots: () -> Unit
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    var selectedSport by remember { mutableStateOf(RacketSport.TENNIS) }
     var metrics by remember { mutableStateOf(GroundstrokeMetrics()) }
     var showGhostPro by remember { mutableStateOf(true) }
-    var isLeftHanded by remember { mutableStateOf(false) }
     var isRecording by remember { mutableStateOf(false) }
+    var secondsRemaining by remember { mutableIntStateOf(RALLY_DURATION_SECONDS) }
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
-    var savedReplayUri by remember { mutableStateOf<Uri?>(null) }
 
+    val rallySamples = remember { mutableStateListOf<RallySample>() }
+    var savedReplayUri by remember { mutableStateOf<Uri?>(null) }
+    var lastRallySummary by remember { mutableStateOf<RallySummary?>(null) }
+
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val analyzer = remember {
-        GroundstrokeAnalyzer(context) { newMetrics -> metrics = newMetrics }
+        GroundstrokeAnalyzer(context) { newMetrics ->
+            metrics = newMetrics
+        }
     }
 
-    LaunchedEffect(selectedSport, isLeftHanded) {
+    LaunchedEffect(selectedSport, selectedStroke, selectedShot, backhandStyle, isLeftHanded) {
         analyzer.currentSport = selectedSport
+        analyzer.currentStroke = selectedStroke
+        analyzer.currentShot = selectedShot
+        analyzer.backhandStyle = backhandStyle
         analyzer.isLeftHanded = isLeftHanded
+    }
+
+    LaunchedEffect(isRecording, metrics.formScore, metrics.kneeBendAngle, metrics.habitAlert) {
+        if (isRecording) {
+            val elapsed = (RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(0)
+            rallySamples.add(
+                RallySample(
+                    elapsedSeconds = elapsed,
+                    formScore = metrics.formScore,
+                    kneeBendAngle = metrics.kneeBendAngle,
+                    habitAlert = metrics.habitAlert
+                )
+            )
+        }
+    }
+
+    fun finishRallyRecording() {
+        val elapsed = (RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(1)
+        lastRallySummary = buildRallySummary(
+            samples = rallySamples.toList(),
+            finalMetrics = metrics,
+            elapsedSeconds = elapsed,
+            sport = selectedSport,
+            stroke = selectedStroke,
+            shot = selectedShot
+        )
+        activeRecording?.stop()
+        activeRecording = null
+        isRecording = false
+    }
+
+    LaunchedEffect(isRecording) {
+        if (isRecording) {
+            secondsRemaining = RALLY_DURATION_SECONDS
+            while (isRecording && secondsRemaining > 0) {
+                delay(1000L)
+                secondsRemaining -= 1
+            }
+            if (isRecording && secondsRemaining <= 0) {
+                finishRallyRecording()
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeRecording?.stop()
+            analyzer.close()
+            analysisExecutor.shutdown()
+        }
     }
 
     if (savedReplayUri != null) {
         GroundstrokeReplayScreen(
             videoUri = savedReplayUri!!,
-            sport = selectedSport,
-            metrics = metrics,
+            summary = lastRallySummary ?: buildRallySummary(
+                samples = emptyList(),
+                finalMetrics = metrics,
+                elapsedSeconds = RALLY_DURATION_SECONDS,
+                sport = selectedSport,
+                stroke = selectedStroke,
+                shot = selectedShot
+            ),
             onClose = { savedReplayUri = null }
         )
         return
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -338,7 +1127,7 @@ fun GroundstrokeCameraScreen() {
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                         .also {
-                            it.setAnalyzer(Executors.newSingleThreadExecutor()) { proxy ->
+                            it.setAnalyzer(analysisExecutor) { proxy ->
                                 analyzer.analyzeFrame(proxy)
                             }
                         }
@@ -377,43 +1166,45 @@ fun GroundstrokeCameraScreen() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "RacketVision AI",
-                    color = Color(0xFF00FF88),
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
+                TextButton(
+                    onClick = {
+                        if (isRecording) finishRallyRecording()
+                        onBackToShots()
+                    }
+                ) {
+                    Text("← Shots", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+
+                // 1-minute rally countdown pill
+                Surface(
+                    shape = CircleShape,
+                    color = if (isRecording) Color(0xCCFF3B30) else DarkPillBg
+                ) {
+                    val mins = secondsRemaining / 60
+                    val secs = secondsRemaining % 60
+                    Text(
+                        text = String.format("%02d:%02d", mins, secs),
+                        color = Color.White,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+
+                FilterChip(
+                    selected = showGhostPro,
+                    onClick = { showGhostPro = !showGhostPro },
+                    label = { Text("Ghost", fontSize = 11.sp, maxLines = 1) }
                 )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = showGhostPro,
-                        onClick = { showGhostPro = !showGhostPro },
-                        label = { Text("Ghost", fontSize = 11.sp, maxLines = 1) }
-                    )
-                    FilterChip(
-                        selected = isLeftHanded,
-                        onClick = { isLeftHanded = !isLeftHanded },
-                        label = { Text(if (isLeftHanded) "Lefty" else "Righty", fontSize = 11.sp, maxLines = 1) }
-                    )
-                }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                RacketSport.entries.forEach { sport ->
-                    FilterChip(
-                        selected = selectedSport == sport,
-                        onClick = { selectedSport = sport },
-                        label = { Text(sport.label, fontWeight = FontWeight.Bold) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color(0xFF00FF88),
-                            selectedLabelColor = Color.Black
-                        )
-                    )
-                }
-            }
+            Text(
+                text = "${selectedSport.upperLabel} • $selectedShot",
+                color = NeonGreen,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 2.dp)
+            )
 
             metrics.habitAlert?.let { alertMsg ->
                 Box(
@@ -437,19 +1228,25 @@ fun GroundstrokeCameraScreen() {
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Button(
                 onClick = {
-                    val capture = videoCapture ?: return@Button
                     if (isRecording) {
-                        activeRecording?.stop()
-                        activeRecording = null
-                        isRecording = false
+                        finishRallyRecording()
                     } else {
+                        val capture = videoCapture ?: return@Button
+                        rallySamples.clear()
+                        analyzer.resetRallyStats()
+                        lastRallySummary = null
+
                         val contentValues = ContentValues().apply {
-                            put(MediaStore.MediaColumns.DISPLAY_NAME, selectedSport.label + "_" + System.currentTimeMillis())
+                            put(
+                                MediaStore.MediaColumns.DISPLAY_NAME,
+                                "${selectedSport.label}_${selectedShot.replace(" ", "_")}_${System.currentTimeMillis()}.mp4"
+                            )
                             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
                         }
                         val outputOptions = MediaStoreOutputOptions.Builder(
@@ -469,13 +1266,13 @@ fun GroundstrokeCameraScreen() {
                     }
                 },
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isRecording) Color.Red else Color(0xFF00FF88)
+                    containerColor = if (isRecording) Color.Red else NeonGreen
                 ),
                 shape = CircleShape,
                 modifier = Modifier.padding(bottom = 10.dp)
             ) {
                 Text(
-                    text = if (isRecording) "STOP & REVIEW RALLY" else "RECORD " + selectedSport.label.uppercase(),
+                    text = if (isRecording) "STOP & REVIEW RALLY" else "START 60s RALLY",
                     color = if (isRecording) Color.White else Color.Black,
                     fontWeight = FontWeight.Bold
                 )
@@ -491,9 +1288,9 @@ fun GroundstrokeCameraScreen() {
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        SportMetricGauge("Form Score", "" + metrics.formScore + "%", Color(0xFF00FF88), Modifier.weight(1f))
-                        SportMetricGauge("Clean Reps", "" + metrics.cleanReps + "/" + metrics.totalReps, Color(0xFF00E5FF), Modifier.weight(1f))
-                        SportMetricGauge("Knee Load", "" + metrics.kneeBendAngle + " deg", Color(0xFF00E5FF), Modifier.weight(1f))
+                        SportMetricGauge("Form Score", "${metrics.formScore}%", NeonGreen, Modifier.weight(1f))
+                        SportMetricGauge("Clean Reps", "${metrics.cleanReps}/${metrics.totalReps}", NeonCyan, Modifier.weight(1f))
+                        SportMetricGauge("Knee Load", "${metrics.kneeBendAngle}°", NeonCyan, Modifier.weight(1f))
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -511,7 +1308,7 @@ fun GroundstrokeCameraScreen() {
 }
 
 // ==========================================
-// 4. NEON STICK FIGURE & METRIC GAUGE UI
+// 5. NEON STICK FIGURE, GHOST & REPLAY
 // ==========================================
 
 @Composable
@@ -525,7 +1322,7 @@ fun GroundstrokeStickOverlay(metrics: GroundstrokeMetrics) {
     )
 
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val skeletonColor = if (metrics.habitAlert == null) Color(0xFF00FF88) else Color(0xFFFF9500)
+        val skeletonColor = if (metrics.habitAlert == null) NeonGreen else Color(0xFFFF9500)
 
         connections.forEach { (startIdx, endIdx) ->
             if (startIdx < landmarks.size && endIdx < landmarks.size) {
@@ -583,10 +1380,6 @@ fun SportMetricGauge(label: String, value: String, ringColor: Color, modifier: M
         )
     }
 }
-
-// ==========================================
-// 5. SPORT-SPECIFIC GHOST PRO OVERLAY
-// ==========================================
 
 @Composable
 fun GroundstrokeGhostOverlay(
@@ -679,15 +1472,10 @@ fun GroundstrokeGhostOverlay(
     }
 }
 
-// ==========================================
-// 6. SLOW-MOTION RALLY REPLAY SCREEN
-// ==========================================
-
 @Composable
 fun GroundstrokeReplayScreen(
     videoUri: Uri,
-    sport: RacketSport,
-    metrics: GroundstrokeMetrics,
+    summary: RallySummary,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -719,7 +1507,11 @@ fun GroundstrokeReplayScreen(
         onDispose { exoPlayer.release() }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -736,7 +1528,10 @@ fun GroundstrokeReplayScreen(
 
         Button(
             onClick = onClose,
-            modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp, end = 16.dp),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(top = 16.dp, end = 16.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC121A1E))
         ) {
             Text("Done", color = Color.White)
@@ -746,12 +1541,13 @@ fun GroundstrokeReplayScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(Color(0xDD121A1E), RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .navigationBarsPadding()
+                .background(Color(0xE6121A1E), RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                 .padding(16.dp)
         ) {
             Text(
-                text = sport.label + " Session: " + metrics.cleanReps + "/" + metrics.totalReps + " Clean Reps",
-                color = Color(0xFF00FF88),
+                text = "${summary.feedbackHeadline} • Avg ${summary.avgFormScore}% • ${summary.cleanReps}/${summary.totalReps} Clean",
+                color = NeonGreen,
                 fontWeight = FontWeight.Bold,
                 fontSize = 14.sp
             )
@@ -764,8 +1560,8 @@ fun GroundstrokeReplayScreen(
                     exoPlayer.seekTo((fraction * videoDuration).toLong())
                 },
                 colors = SliderDefaults.colors(
-                    thumbColor = Color(0xFF00FF88),
-                    activeTrackColor = Color(0xFF00FF88)
+                    thumbColor = NeonGreen,
+                    activeTrackColor = NeonGreen
                 )
             )
 
@@ -786,12 +1582,13 @@ fun GroundstrokeReplayScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Coach Note: " + metrics.coachingTip,
+                text = summary.feedbackDetail,
                 color = Color.White,
-                fontSize = 13.sp
+                fontSize = 13.sp,
+                lineHeight = 18.sp
             )
         }
     }
