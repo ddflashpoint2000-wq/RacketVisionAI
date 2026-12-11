@@ -271,7 +271,6 @@ fun calculateJointAngle(a: NormalizedLandmark, b: NormalizedLandmark, c: Normali
 
 fun evaluatePoseLandmarks(
     pose: List<NormalizedLandmark>,
-    sport: RacketSport,
     isLeftHanded: Boolean
 ): Triple<Int, Int, Int> {
     val shoulderIdx = if (isLeftHanded) 11 else 12
@@ -285,31 +284,7 @@ fun evaluatePoseLandmarks(
     val kneeAngle = calculateJointAngle(pose[hipIdx], pose[kneeIdx], pose[ankleIdx]).toInt()
     val torsoAngle = calculateJointAngle(pose[shoulderIdx], pose[hipIdx], pose[ankleIdx]).toInt()
 
-    val wristBehindHip = if (isLeftHanded) {
-        pose[wristIdx].x() - pose[hipIdx].x()
-    } else {
-        pose[hipIdx].x() - pose[wristIdx].x()
-    }
-
-    val score = when (sport) {
-        RacketSport.TENNIS -> {
-            val kneeScore = max(0, 100 - abs(kneeAngle - 120))
-            val swingScore = if (elbowAngle in 115..165) 95 else 72
-            ((kneeScore + swingScore) / 2).coerceIn(45, 99)
-        }
-        RacketSport.PADEL -> {
-            val isOverSwinging = wristBehindHip > 0.14f
-            val kneeScore = max(0, 100 - abs(kneeAngle - 115))
-            (if (isOverSwinging) kneeScore - 25 else kneeScore).coerceIn(40, 99)
-        }
-        RacketSport.PICKLEBALL -> {
-            val isBigSwing = wristBehindHip > 0.11f || elbowAngle > 155
-            val kneeScore = max(0, 100 - abs(kneeAngle - 110))
-            (if (isBigSwing) kneeScore - 25 else kneeScore).coerceIn(40, 99)
-        }
-    }
-
-    return Triple(kneeAngle, elbowAngle, torsoAngle) to score
+    return Triple(kneeAngle, elbowAngle, torsoAngle)
 }
 
 private fun Triple<Int, Int, Int>.toScore(
@@ -479,7 +454,7 @@ suspend fun analyzeVideoFileForPose(
                 val res = landmarker.detectForVideo(mpImage, posMs)
                 val pose = res.landmarks().firstOrNull()
                 if (pose != null && pose.size >= 29) {
-                    val angles = evaluatePoseLandmarks(pose, sport, isLeftHanded)
+                    val angles = evaluatePoseLandmarks(pose, isLeftHanded)
                     val (score, alert) = angles.toScore(pose, sport, isLeftHanded)
                     tracked.add(
                         TrackedPoseFrame(
@@ -498,7 +473,6 @@ suspend fun analyzeVideoFileForPose(
             posMs += stepMs
         }
     } catch (_: Exception) {
-        // Fallback summary returned cleanly if a codec/frame cannot be decoded
     } finally {
         try {
             landmarker?.close()
@@ -598,7 +572,7 @@ class GroundstrokeAnalyzer(
         val hipIdx = if (isLeftHanded) 23 else 24
         val wristIdx = if (isLeftHanded) 15 else 16
 
-        val angles = evaluatePoseLandmarks(pose, currentSport, isLeftHanded)
+        val angles = evaluatePoseLandmarks(pose, isLeftHanded)
         val (score, habitWarning) = angles.toScore(pose, currentSport, isLeftHanded)
 
         val now = SystemClock.uptimeMillis()
@@ -1688,7 +1662,6 @@ fun GroundstrokeCameraScreen(
     var isFrontCamera by remember { mutableStateOf(false) }
     var orientation by remember { mutableStateOf(FilmingOrientation.VERTICAL) }
 
-    // 6s countdown starts only once the user presses Start Recording on the main record screen
     var hasStartedCountdown by remember { mutableStateOf(false) }
     var prepSecondsRemaining by remember { mutableIntStateOf(PRE_RALLY_SECONDS) }
 
@@ -1769,7 +1742,6 @@ fun GroundstrokeCameraScreen(
         hasStartedCountdown = false
     }
 
-    // 6 5 4 3 2 1 countdown before 60s recording starts
     LaunchedEffect(hasStartedCountdown) {
         if (hasStartedCountdown) {
             prepSecondsRemaining = PRE_RALLY_SECONDS
@@ -1784,7 +1756,6 @@ fun GroundstrokeCameraScreen(
         }
     }
 
-    // Capture live pose landmarks & joint metrics during active recording for replay stickman
     LaunchedEffect(isRecording, metrics.landmarks, metrics.formScore, metrics.kneeBendAngle, metrics.elbowAngle, metrics.torsoTiltAngle) {
         if (isRecording && metrics.landmarks.isNotEmpty()) {
             val elapsedMs = ((RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(0)) * 1000L
@@ -1894,7 +1865,6 @@ fun GroundstrokeCameraScreen(
             )
         }
 
-        // Top controls
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2033,7 +2003,6 @@ fun GroundstrokeCameraScreen(
             }
         }
 
-        // Countdown banner once Start Recording is pressed
         if (hasStartedCountdown) {
             Column(
                 modifier = Modifier
@@ -2064,7 +2033,6 @@ fun GroundstrokeCameraScreen(
             }
         }
 
-        // Bottom record action button
         Button(
             onClick = {
                 if (isRecording) {
@@ -2301,7 +2269,6 @@ fun RallyAnalysisReplayScreen(
                         }
                     }
 
-                    // Arms / Body / Legs joint breakdown toggles
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2353,7 +2320,6 @@ fun RallyAnalysisReplayScreen(
                 }
             }
 
-            // Video + tracked stickman skeleton overlay
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2380,7 +2346,6 @@ fun RallyAnalysisReplayScreen(
                 )
             }
 
-            // Post-analysis coaching panel
             if (!hideUi) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
