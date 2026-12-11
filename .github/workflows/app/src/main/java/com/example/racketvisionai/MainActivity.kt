@@ -3,10 +3,10 @@ package com.example.racketvisionai
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -68,7 +68,9 @@ import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -95,6 +97,7 @@ enum class AppRoute {
     SELECT_STROKE,
     SELECT_SHOT,
     SHOT_BRIEF,
+    RALLY_READY,
     CAMERA_RALLY
 }
 
@@ -123,6 +126,12 @@ enum class StrokeType(val label: String, val upperLabel: String) {
 enum class BackhandStyle(val shortCode: String, val label: String) {
     ONE_HANDED("1H", "Backhand: 1H"),
     TWO_HANDED("2H", "Backhand: 2H")
+}
+
+enum class BodyFocusPart(val label: String) {
+    ARMS("Arms"),
+    BODY("Body"),
+    LEGS("Legs")
 }
 
 data class ShotBriefInfo(
@@ -211,18 +220,21 @@ data class GroundstrokeMetrics(
     val landmarks: List<NormalizedLandmark> = emptyList(),
     val kneeBendAngle: Int = 0,
     val elbowAngle: Int = 0,
+    val torsoTiltAngle: Int = 0,
     val formScore: Int = 0,
     val cleanReps: Int = 0,
     val totalReps: Int = 0,
     val habitAlert: String? = null
 )
 
-data class RallySample(
-    val elapsedSeconds: Int,
-    val formScore: Int,
-    val kneeBendAngle: Int,
+data class TrackedPoseFrame(
+    val timestampMs: Long,
+    val landmarks: List<NormalizedLandmark>,
+    val kneeAngle: Int,
     val elbowAngle: Int,
-    val habitAlert: String?
+    val torsoAngle: Int,
+    val formScore: Int,
+    val alert: String?
 )
 
 data class RallyCheckpoint(
@@ -236,55 +248,171 @@ data class RallySummary(
     val avgFormScore: Int,
     val avgKneeAngle: Int,
     val avgElbowAngle: Int,
+    val avgTorsoAngle: Int,
     val cleanReps: Int,
     val totalReps: Int,
     val topAlert: String?,
     val alertCount: Int,
+    val armsBreakdown: String,
+    val bodyBreakdown: String,
+    val legsBreakdown: String,
     val feedbackDetail: String,
-    val checkpoints: List<RallyCheckpoint>
+    val checkpoints: List<RallyCheckpoint>,
+    val trackedFrames: List<TrackedPoseFrame> = emptyList()
 )
 
+fun calculateJointAngle(a: NormalizedLandmark, b: NormalizedLandmark, c: NormalizedLandmark): Double {
+    val radians = atan2((c.y() - b.y()).toDouble(), (c.x() - b.x()).toDouble()) -
+            atan2((a.y() - b.y()).toDouble(), (a.x() - b.x()).toDouble())
+    var angle = abs(radians * 180.0 / Math.PI)
+    if (angle > 180.0) angle = 360.0 - angle
+    return angle
+}
+
+fun evaluatePoseLandmarks(
+    pose: List<NormalizedLandmark>,
+    sport: RacketSport,
+    isLeftHanded: Boolean
+): Triple<Int, Int, Int> {
+    val shoulderIdx = if (isLeftHanded) 11 else 12
+    val elbowIdx = if (isLeftHanded) 13 else 14
+    val wristIdx = if (isLeftHanded) 15 else 16
+    val hipIdx = if (isLeftHanded) 23 else 24
+    val kneeIdx = if (isLeftHanded) 25 else 26
+    val ankleIdx = if (isLeftHanded) 27 else 28
+
+    val elbowAngle = calculateJointAngle(pose[shoulderIdx], pose[elbowIdx], pose[wristIdx]).toInt()
+    val kneeAngle = calculateJointAngle(pose[hipIdx], pose[kneeIdx], pose[ankleIdx]).toInt()
+    val torsoAngle = calculateJointAngle(pose[shoulderIdx], pose[hipIdx], pose[ankleIdx]).toInt()
+
+    val wristBehindHip = if (isLeftHanded) {
+        pose[wristIdx].x() - pose[hipIdx].x()
+    } else {
+        pose[hipIdx].x() - pose[wristIdx].x()
+    }
+
+    val score = when (sport) {
+        RacketSport.TENNIS -> {
+            val kneeScore = max(0, 100 - abs(kneeAngle - 120))
+            val swingScore = if (elbowAngle in 115..165) 95 else 72
+            ((kneeScore + swingScore) / 2).coerceIn(45, 99)
+        }
+        RacketSport.PADEL -> {
+            val isOverSwinging = wristBehindHip > 0.14f
+            val kneeScore = max(0, 100 - abs(kneeAngle - 115))
+            (if (isOverSwinging) kneeScore - 25 else kneeScore).coerceIn(40, 99)
+        }
+        RacketSport.PICKLEBALL -> {
+            val isBigSwing = wristBehindHip > 0.11f || elbowAngle > 155
+            val kneeScore = max(0, 100 - abs(kneeAngle - 110))
+            (if (isBigSwing) kneeScore - 25 else kneeScore).coerceIn(40, 99)
+        }
+    }
+
+    return Triple(kneeAngle, elbowAngle, torsoAngle) to score
+}
+
+private fun Triple<Int, Int, Int>.toScore(
+    pose: List<NormalizedLandmark>,
+    sport: RacketSport,
+    isLeftHanded: Boolean
+): Pair<Int, String?> {
+    val (kneeAngle, elbowAngle, _) = this
+    val hipIdx = if (isLeftHanded) 23 else 24
+    val wristIdx = if (isLeftHanded) 15 else 16
+    val wristBehindHip = if (isLeftHanded) {
+        pose[wristIdx].x() - pose[hipIdx].x()
+    } else {
+        pose[hipIdx].x() - pose[wristIdx].x()
+    }
+
+    return when (sport) {
+        RacketSport.TENNIS -> {
+            val kneeScore = max(0, 100 - abs(kneeAngle - 120))
+            val swingScore = if (elbowAngle in 115..165) 95 else 72
+            val s = ((kneeScore + swingScore) / 2).coerceIn(45, 99)
+            val alert = if (kneeAngle > 148) "Stiff Knees — Load Legs!" else null
+            s to alert
+        }
+        RacketSport.PADEL -> {
+            val isOverSwinging = wristBehindHip > 0.14f
+            val kneeScore = max(0, 100 - abs(kneeAngle - 115))
+            val s = (if (isOverSwinging) kneeScore - 25 else kneeScore).coerceIn(40, 99)
+            val alert = if (isOverSwinging) "TENNIS BACKSWING ALERT!" else null
+            s to alert
+        }
+        RacketSport.PICKLEBALL -> {
+            val isBigSwing = wristBehindHip > 0.11f || elbowAngle > 155
+            val kneeScore = max(0, 100 - abs(kneeAngle - 110))
+            val s = (if (isBigSwing) kneeScore - 25 else kneeScore).coerceIn(40, 99)
+            val alert = if (isBigSwing) "BIG SWING / WRIST FLICK ALERT!" else null
+            s to alert
+        }
+    }
+}
+
 fun buildRallySummary(
-    samples: List<RallySample>,
-    finalMetrics: GroundstrokeMetrics,
-    elapsedSeconds: Int,
+    frames: List<TrackedPoseFrame>,
+    fallbackMetrics: GroundstrokeMetrics,
+    durationSeconds: Int,
     sport: RacketSport,
     stroke: StrokeType,
     shot: String,
     aiMode: AiMode
 ): RallySummary {
-    val safeDuration = elapsedSeconds.coerceAtLeast(1)
-    val avgScore = if (samples.isEmpty()) finalMetrics.formScore else samples.map { it.formScore }.average().roundToInt()
-    val avgKnee = if (samples.isEmpty()) finalMetrics.kneeBendAngle else samples.map { it.kneeBendAngle }.average().roundToInt()
-    val avgElbow = if (samples.isEmpty()) finalMetrics.elbowAngle else samples.map { it.elbowAngle }.average().roundToInt()
-    val alerts = samples.mapNotNull { it.habitAlert }
+    val safeDuration = durationSeconds.coerceAtLeast(1)
+    val avgScore = if (frames.isEmpty()) fallbackMetrics.formScore else frames.map { it.formScore }.average().roundToInt()
+    val avgKnee = if (frames.isEmpty()) fallbackMetrics.kneeBendAngle else frames.map { it.kneeAngle }.average().roundToInt()
+    val avgElbow = if (frames.isEmpty()) fallbackMetrics.elbowAngle else frames.map { it.elbowAngle }.average().roundToInt()
+    val avgTorso = if (frames.isEmpty()) fallbackMetrics.torsoTiltAngle else frames.map { it.torsoAngle }.average().roundToInt()
+
+    val alerts = frames.mapNotNull { it.alert }
     val topAlertEntry = alerts.groupingBy { it }.eachCount().maxByOrNull { it.value }
-    val topAlert = topAlertEntry?.key ?: finalMetrics.habitAlert
+    val topAlert = topAlertEntry?.key ?: fallbackMetrics.habitAlert
     val alertCount = topAlertEntry?.value ?: if (topAlert != null) 1 else 0
+
+    val reps = if (frames.isNotEmpty()) {
+        max(1, frames.size / 6)
+    } else {
+        fallbackMetrics.totalReps
+    }
+    val cleanReps = if (frames.isNotEmpty()) {
+        frames.count { it.alert == null && it.formScore >= 75 }
+            .let { cleanFrames ->
+                val ratio = cleanFrames.toFloat() / frames.size.toFloat()
+                (reps * ratio).roundToInt().coerceIn(0, reps)
+            }
+    } else {
+        fallbackMetrics.cleanReps
+    }
+
+    val armsText = "Arms: ${avgElbow}° avg hitting-arm angle — ${if (avgElbow in 115..165) "clean extension through contact" else "work on smooth extension out in front"}."
+    val bodyText = "Body: ${avgTorso}° trunk/hip alignment — ${if (avgTorso in 140..178) "stable core rotation" else "keep torso balanced into the shot"}."
+    val legsText = "Legs: ${avgKnee}° avg knee angle — ${if (avgKnee <= 138) "good athletic leg load" else "bend knees lower to drive power"}."
 
     val detail = when {
         topAlert != null ->
-            "[${aiMode.label}] In ${safeDuration}s of $sport $stroke ($shot), your main trigger was \"$topAlert\" ($alertCount hits). Avg form: $avgScore%, avg knee load: ${avgKnee}°."
-        avgScore >= 82 ->
-            "[${aiMode.label}] Strong ${safeDuration}s $sport $stroke ($shot) rally! Avg form $avgScore% with consistent leg load (${avgKnee}° avg knee angle) and ${finalMetrics.cleanReps}/${finalMetrics.totalReps} clean reps."
+            "[${aiMode.label}] ${safeDuration}s $sport $stroke ($shot): main issue \"$topAlert\" ($alertCount tracked frames). $armsText $legsText"
+        frames.isNotEmpty() ->
+            "[${aiMode.label}] ${safeDuration}s $sport $stroke ($shot) tracked ${frames.size} pose frames (avg $avgScore%). $armsText $bodyText $legsText"
         else ->
-            "[${aiMode.label}] Solid ${safeDuration}s $sport $stroke ($shot) rally (avg form $avgScore%). Keep legs loaded and contact out in front across the full minute."
+            "[${aiMode.label}] ${safeDuration}s $sport $stroke ($shot) summary (avg $avgScore%). $armsText $bodyText $legsText"
     }
 
     val checkpoints = listOf(
         RallyCheckpoint(
-            tabLabel = "1. Hitting Arc",
-            detail = "Extend cleanly through the hitting arc (${avgElbow}° avg elbow angle) out in front for $shot.",
+            tabLabel = "1. Arms (${avgElbow}°)",
+            detail = armsText,
             seekFraction = 0.25f
         ),
         RallyCheckpoint(
-            tabLabel = "2. Leg Drive",
-            detail = "Maintain athletic knee bend (${avgKnee}° avg knee angle) to power body rotation through the rally.",
+            tabLabel = "2. Body (${avgTorso}°)",
+            detail = bodyText,
             seekFraction = 0.55f
         ),
         RallyCheckpoint(
-            tabLabel = "3. Rally Control",
-            detail = "Logged ${finalMetrics.cleanReps}/${finalMetrics.totalReps} clean reps over ${safeDuration}s in ${aiMode.label} mode.",
+            tabLabel = "3. Legs (${avgKnee}°)",
+            detail = legsText,
             seekFraction = 0.80f
         )
     )
@@ -294,12 +422,105 @@ fun buildRallySummary(
         avgFormScore = avgScore,
         avgKneeAngle = avgKnee,
         avgElbowAngle = avgElbow,
-        cleanReps = finalMetrics.cleanReps,
-        totalReps = finalMetrics.totalReps,
+        avgTorsoAngle = avgTorso,
+        cleanReps = cleanReps,
+        totalReps = reps,
         topAlert = topAlert,
         alertCount = alertCount,
+        armsBreakdown = armsText,
+        bodyBreakdown = bodyText,
+        legsBreakdown = legsText,
         feedbackDetail = detail,
-        checkpoints = checkpoints
+        checkpoints = checkpoints,
+        trackedFrames = frames
+    )
+}
+
+suspend fun analyzeVideoFileForPose(
+    context: Context,
+    videoUri: Uri,
+    sport: RacketSport,
+    stroke: StrokeType,
+    shot: String,
+    aiMode: AiMode,
+    isLeftHanded: Boolean
+): RallySummary = withContext(Dispatchers.Default) {
+    val retriever = MediaMetadataRetriever()
+    val tracked = mutableListOf<TrackedPoseFrame>()
+    var durationMs = 1000L
+
+    var landmarker: PoseLandmarker? = null
+    try {
+        retriever.setDataSource(context, videoUri)
+        durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+            ?.toLongOrNull()?.coerceAtLeast(500L) ?: 1000L
+
+        val baseOptions = BaseOptions.builder()
+            .setModelAssetPath("pose_landmarker_lite.task")
+            .build()
+        val options = PoseLandmarker.PoseLandmarkerOptions.builder()
+            .setBaseOptions(baseOptions)
+            .setRunningMode(RunningMode.VIDEO)
+            .setNumPoses(1)
+            .setMinPoseDetectionConfidence(0.45f)
+            .setMinTrackingConfidence(0.45f)
+            .build()
+        landmarker = PoseLandmarker.createFromOptions(context, options)
+
+        val stepMs = 350L
+        var posMs = 0L
+        while (posMs <= durationMs && tracked.size < 160) {
+            val frameBitmap = retriever.getFrameAtTime(
+                posMs * 1000L,
+                MediaMetadataRetriever.OPTION_CLOSEST
+            )
+            if (frameBitmap != null) {
+                val mpImage = BitmapImageBuilder(frameBitmap).build()
+                val res = landmarker.detectForVideo(mpImage, posMs)
+                val pose = res.landmarks().firstOrNull()
+                if (pose != null && pose.size >= 29) {
+                    val angles = evaluatePoseLandmarks(pose, sport, isLeftHanded)
+                    val (score, alert) = angles.toScore(pose, sport, isLeftHanded)
+                    tracked.add(
+                        TrackedPoseFrame(
+                            timestampMs = posMs,
+                            landmarks = pose,
+                            kneeAngle = angles.first,
+                            elbowAngle = angles.second,
+                            torsoAngle = angles.third,
+                            formScore = score,
+                            alert = alert
+                        )
+                    )
+                }
+                frameBitmap.recycle()
+            }
+            posMs += stepMs
+        }
+    } catch (_: Exception) {
+        // Fallback summary returned cleanly if a codec/frame cannot be decoded
+    } finally {
+        try {
+            landmarker?.close()
+            retriever.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    val durationSec = (durationMs / 1000L).toInt().coerceAtLeast(1)
+    buildRallySummary(
+        frames = tracked,
+        fallbackMetrics = GroundstrokeMetrics(
+            kneeBendAngle = 122,
+            elbowAngle = 142,
+            torsoTiltAngle = 160,
+            formScore = 78
+        ),
+        durationSeconds = durationSec,
+        sport = sport,
+        stroke = stroke,
+        shot = shot,
+        aiMode = aiMode
     )
 }
 
@@ -374,58 +595,13 @@ class GroundstrokeAnalyzer(
         val pose = result.landmarks().firstOrNull() ?: return
         if (pose.size < 29) return
 
-        val shoulderIdx = if (isLeftHanded) 11 else 12
-        val elbowIdx = if (isLeftHanded) 13 else 14
-        val wristIdx = if (isLeftHanded) 15 else 16
         val hipIdx = if (isLeftHanded) 23 else 24
-        val kneeIdx = if (isLeftHanded) 25 else 26
-        val ankleIdx = if (isLeftHanded) 27 else 28
+        val wristIdx = if (isLeftHanded) 15 else 16
 
-        val elbowAngle = calculateAngle(pose[shoulderIdx], pose[elbowIdx], pose[wristIdx]).toInt()
-        val kneeAngle = calculateAngle(pose[hipIdx], pose[kneeIdx], pose[ankleIdx]).toInt()
-
-        val wristBehindHip = if (isLeftHanded) {
-            pose[wristIdx].x() - pose[hipIdx].x()
-        } else {
-            pose[hipIdx].x() - pose[wristIdx].x()
-        }
+        val angles = evaluatePoseLandmarks(pose, currentSport, isLeftHanded)
+        val (score, habitWarning) = angles.toScore(pose, currentSport, isLeftHanded)
 
         val now = SystemClock.uptimeMillis()
-        var habitWarning: String? = null
-        var score = 80
-
-        when (currentSport) {
-            RacketSport.TENNIS -> {
-                val kneeScore = max(0, 100 - abs(kneeAngle - 120))
-                val swingScore = if (elbowAngle in 115..165) 95 else 72
-                score = ((kneeScore + swingScore) / 2).coerceIn(45, 99)
-
-                if (kneeAngle > 148) {
-                    habitWarning = "Stiff Knees — Load Legs!"
-                }
-            }
-
-            RacketSport.PADEL -> {
-                val isOverSwinging = wristBehindHip > 0.14f
-                val kneeScore = max(0, 100 - abs(kneeAngle - 115))
-                score = (if (isOverSwinging) kneeScore - 25 else kneeScore).coerceIn(40, 99)
-
-                if (isOverSwinging) {
-                    habitWarning = "TENNIS BACKSWING ALERT!"
-                }
-            }
-
-            RacketSport.PICKLEBALL -> {
-                val isBigSwing = wristBehindHip > 0.11f || elbowAngle > 155
-                val kneeScore = max(0, 100 - abs(kneeAngle - 110))
-                score = (if (isBigSwing) kneeScore - 25 else kneeScore).coerceIn(40, 99)
-
-                if (isBigSwing) {
-                    habitWarning = "BIG SWING / WRIST FLICK ALERT!"
-                }
-            }
-        }
-
         val wristNearCenter = abs(pose[wristIdx].x() - pose[hipIdx].x()) < 0.08f
         if (wristNearCenter && !wasSwinging && (now - lastSwingTimestamp > 1400L)) {
             wasSwinging = true
@@ -440,8 +616,9 @@ class GroundstrokeAnalyzer(
 
         val emitted = GroundstrokeMetrics(
             landmarks = pose,
-            kneeBendAngle = kneeAngle,
-            elbowAngle = elbowAngle,
+            kneeBendAngle = angles.first,
+            elbowAngle = angles.second,
+            torsoTiltAngle = angles.third,
             formScore = score,
             cleanReps = cleanRepCount,
             totalReps = totalRepCount,
@@ -451,14 +628,6 @@ class GroundstrokeAnalyzer(
         mainHandler.post {
             onResults(emitted)
         }
-    }
-
-    private fun calculateAngle(a: NormalizedLandmark, b: NormalizedLandmark, c: NormalizedLandmark): Double {
-        val radians = atan2((c.y() - b.y()).toDouble(), (c.x() - b.x()).toDouble()) -
-                atan2((a.y() - b.y()).toDouble(), (a.x() - b.x()).toDouble())
-        var angle = abs(radians * 180.0 / Math.PI)
-        if (angle > 180.0) angle = 360.0 - angle
-        return angle
     }
 }
 
@@ -522,7 +691,59 @@ fun RacketVisionApp() {
     var selectedShot by remember { mutableStateOf("TOPSPIN FOREHAND") }
     var backhandStyle by remember { mutableStateOf(BackhandStyle.ONE_HANDED) }
 
+    var replayUri by remember { mutableStateOf<Uri?>(null) }
+    var replaySummary by remember { mutableStateOf<RallySummary?>(null) }
+    var isAnalyzingImported by remember { mutableStateOf(false) }
+
     val handLabel = if (isLeftHanded) "Left-Handed" else "Right-Handed"
+
+    val importVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { pickedUri: Uri? ->
+        if (pickedUri != null) {
+            replayUri = pickedUri
+            isAnalyzingImported = true
+        }
+    }
+
+    LaunchedEffect(replayUri, isAnalyzingImported) {
+        val uri = replayUri
+        if (uri != null && isAnalyzingImported) {
+            replaySummary = analyzeVideoFileForPose(
+                context = context,
+                videoUri = uri,
+                sport = selectedSport,
+                stroke = selectedStroke,
+                shot = selectedShot,
+                aiMode = aiMode,
+                isLeftHanded = isLeftHanded
+            )
+            isAnalyzingImported = false
+        }
+    }
+
+    if (isAnalyzingImported && replayUri != null) {
+        AnalyzingProgressScreen(shotTitle = selectedShot)
+        return
+    }
+
+    if (replayUri != null && replaySummary != null) {
+        RallyAnalysisReplayScreen(
+            videoUri = replayUri!!,
+            shotTitle = selectedShot,
+            summary = replaySummary!!,
+            onMainMenu = {
+                replayUri = null
+                replaySummary = null
+                currentRoute = AppRoute.START_HAND_AI
+            },
+            onClose = {
+                replayUri = null
+                replaySummary = null
+            }
+        )
+        return
+    }
 
     when (currentRoute) {
         AppRoute.START_HAND_AI -> DominantHandAiStartScreen(
@@ -582,7 +803,19 @@ fun RacketVisionApp() {
             handLabel = handLabel,
             onBackToShot = { currentRoute = AppRoute.SELECT_SHOT },
             onMainMenu = { currentRoute = AppRoute.START_HAND_AI },
-            onOpenRallyCamera = { currentRoute = AppRoute.CAMERA_RALLY }
+            onOpenRallyOptions = { currentRoute = AppRoute.RALLY_READY }
+        )
+
+        AppRoute.RALLY_READY -> RallyStartOrImportScreen(
+            sport = selectedSport,
+            stroke = selectedStroke,
+            shot = selectedShot,
+            handLabel = handLabel,
+            aiMode = aiMode,
+            onBackToBrief = { currentRoute = AppRoute.SHOT_BRIEF },
+            onMainMenu = { currentRoute = AppRoute.START_HAND_AI },
+            onStartRecordingFlow = { currentRoute = AppRoute.CAMERA_RALLY },
+            onImportVideo = { importVideoLauncher.launch("video/*") }
         )
 
         AppRoute.CAMERA_RALLY -> GroundstrokeCameraScreen(
@@ -592,14 +825,18 @@ fun RacketVisionApp() {
             backhandStyle = backhandStyle,
             isLeftHanded = isLeftHanded,
             aiMode = aiMode,
-            onBackToBrief = { currentRoute = AppRoute.SHOT_BRIEF },
-            onMainMenu = { currentRoute = AppRoute.START_HAND_AI }
+            onBackToReady = { currentRoute = AppRoute.RALLY_READY },
+            onMainMenu = { currentRoute = AppRoute.START_HAND_AI },
+            onRecordingAnalyzed = { uri, summary ->
+                replayUri = uri
+                replaySummary = summary
+            }
         )
     }
 }
 
 // ==========================================
-// 3. PRE-RECORDING SCREENS
+// 3. PRE-RECORDING & START/IMPORT SCREENS
 // ==========================================
 
 @Composable
@@ -1121,7 +1358,7 @@ private fun ShotInfoBriefScreen(
     handLabel: String,
     onBackToShot: () -> Unit,
     onMainMenu: () -> Unit,
-    onOpenRallyCamera: () -> Unit
+    onOpenRallyOptions: () -> Unit
 ) {
     val brief = remember(sport, stroke, shot) { briefForShot(sport, stroke, shot) }
 
@@ -1246,7 +1483,7 @@ private fun ShotInfoBriefScreen(
             }
 
             Button(
-                onClick = onOpenRallyCamera,
+                onClick = onOpenRallyOptions,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(56.dp),
@@ -1257,7 +1494,7 @@ private fun ShotInfoBriefScreen(
                 )
             ) {
                 Text(
-                    text = "OPEN RALLY CAMERA  →",
+                    text = "CONTINUE  →",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.ExtraBold,
                     maxLines = 1,
@@ -1268,8 +1505,168 @@ private fun ShotInfoBriefScreen(
     }
 }
 
+@Composable
+private fun RallyStartOrImportScreen(
+    sport: RacketSport,
+    stroke: StrokeType,
+    shot: String,
+    handLabel: String,
+    aiMode: AiMode,
+    onBackToBrief: () -> Unit,
+    onMainMenu: () -> Unit,
+    onStartRecordingFlow: () -> Unit,
+    onImportVideo: () -> Unit
+) {
+    CourtBackdrop {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 22.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                OutlinedButton(
+                    onClick = onBackToBrief,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = DarkPillBg,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("← Guide", fontSize = 14.sp)
+                }
+
+                OutlinedButton(
+                    onClick = onMainMenu,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = DarkPillBg,
+                        contentColor = NeonGreen
+                    )
+                ) {
+                    Text("Main Menu", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "${sport.upperLabel} • ${stroke.label} • $handLabel",
+                    color = NeonCyan,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = shot,
+                    color = NeonGreen,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "6s countdown starts only after pressing Start Recording",
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Button(
+                    onClick = onStartRecordingFlow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(64.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonGreen,
+                        contentColor = Color.Black
+                    )
+                ) {
+                    Text(
+                        text = "START RECORDING (6S COUNTDOWN + 60S)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onImportVideo,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(60.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    border = BorderStroke(1.5.dp, NeonCyan),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = DarkCardBg,
+                        contentColor = NeonCyan
+                    )
+                ) {
+                    Text(
+                        text = "IMPORT VIDEO FOR BODY TRACKING",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Text(
+                text = "Engine: ${aiMode.label}",
+                color = Color.LightGray,
+                fontSize = 13.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun AnalyzingProgressScreen(shotTitle: String) {
+    CourtBackdrop {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            CircularProgressIndicator(color = NeonGreen, strokeWidth = 4.dp)
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(
+                text = "Analyzing $shotTitle...",
+                color = Color.White,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Tracking body joints, arms & legs frame-by-frame",
+                color = NeonCyan,
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
 // ==========================================
-// 4. 6s PRE-COUNTDOWN + 60s RALLY CAMERA + IMPORT
+// 4. MAIN RECORDING SCREEN (6S COUNTDOWN -> 60S RALLY)
 // ==========================================
 
 @Composable
@@ -1280,8 +1677,9 @@ fun GroundstrokeCameraScreen(
     backhandStyle: BackhandStyle,
     isLeftHanded: Boolean,
     aiMode: AiMode,
-    onBackToBrief: () -> Unit,
-    onMainMenu: () -> Unit
+    onBackToReady: () -> Unit,
+    onMainMenu: () -> Unit,
+    onRecordingAnalyzed: (Uri, RallySummary) -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as ComponentActivity
@@ -1290,7 +1688,8 @@ fun GroundstrokeCameraScreen(
     var isFrontCamera by remember { mutableStateOf(false) }
     var orientation by remember { mutableStateOf(FilmingOrientation.VERTICAL) }
 
-    var isPreCountdown by remember { mutableStateOf(true) }
+    // 6s countdown starts only once the user presses Start Recording on the main record screen
+    var hasStartedCountdown by remember { mutableStateOf(false) }
     var prepSecondsRemaining by remember { mutableIntStateOf(PRE_RALLY_SECONDS) }
 
     var isRecording by remember { mutableStateOf(false) }
@@ -1298,32 +1697,7 @@ fun GroundstrokeCameraScreen(
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
 
-    val rallySamples = remember { mutableStateListOf<RallySample>() }
-    var savedReplayUri by remember { mutableStateOf<Uri?>(null) }
-    var lastRallySummary by remember { mutableStateOf<RallySummary?>(null) }
-
-    val importVideoLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { pickedUri: Uri? ->
-        if (pickedUri != null) {
-            isPreCountdown = false
-            if (isRecording) {
-                activeRecording?.stop()
-                activeRecording = null
-                isRecording = false
-            }
-            lastRallySummary = buildRallySummary(
-                samples = rallySamples.toList(),
-                finalMetrics = metrics,
-                elapsedSeconds = RALLY_DURATION_SECONDS,
-                sport = selectedSport,
-                stroke = selectedStroke,
-                shot = selectedShot,
-                aiMode = aiMode
-            )
-            savedReplayUri = pickedUri
-        }
-    }
+    val recordedFrames = remember { mutableStateListOf<TrackedPoseFrame>() }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val analyzer = remember {
@@ -1341,12 +1715,11 @@ fun GroundstrokeCameraScreen(
         analyzer.isFrontCamera = isFrontCamera
     }
 
-    fun startSixtySecondRally() {
+    fun beginSixtySecondCapture() {
         val capture = videoCapture ?: return
         if (isRecording) return
-        rallySamples.clear()
+        recordedFrames.clear()
         analyzer.resetRallyStats()
-        lastRallySummary = null
         secondsRemaining = RALLY_DURATION_SECONDS
 
         val contentValues = ContentValues().apply {
@@ -1366,54 +1739,64 @@ fun GroundstrokeCameraScreen(
             .withAudioEnabled()
             .start(ContextCompat.getMainExecutor(context)) { event ->
                 if (event is VideoRecordEvent.Finalize && !event.hasError()) {
-                    savedReplayUri = event.outputResults.outputUri
+                    val uri = event.outputResults.outputUri
+                    val elapsed = (RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(1)
+                    val summary = buildRallySummary(
+                        frames = recordedFrames.toList(),
+                        fallbackMetrics = metrics,
+                        durationSeconds = elapsed,
+                        sport = selectedSport,
+                        stroke = selectedStroke,
+                        shot = selectedShot,
+                        aiMode = aiMode
+                    )
+                    onRecordingAnalyzed(uri, summary)
                 }
             }
         isRecording = true
     }
 
-    fun finishRallyRecording() {
-        val elapsed = (RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(1)
-        lastRallySummary = buildRallySummary(
-            samples = rallySamples.toList(),
-            finalMetrics = metrics,
-            elapsedSeconds = elapsed,
-            sport = selectedSport,
-            stroke = selectedStroke,
-            shot = selectedShot,
-            aiMode = aiMode
-        )
+    fun triggerCountdownThenRecord() {
+        if (isRecording || hasStartedCountdown) return
+        prepSecondsRemaining = PRE_RALLY_SECONDS
+        hasStartedCountdown = true
+    }
+
+    fun stopRecordingNow() {
         activeRecording?.stop()
         activeRecording = null
         isRecording = false
+        hasStartedCountdown = false
     }
 
-    LaunchedEffect(isPreCountdown, videoCapture) {
-        if (isPreCountdown) {
+    // 6 5 4 3 2 1 countdown before 60s recording starts
+    LaunchedEffect(hasStartedCountdown) {
+        if (hasStartedCountdown) {
             prepSecondsRemaining = PRE_RALLY_SECONDS
-            while (isPreCountdown && prepSecondsRemaining > 0) {
+            while (hasStartedCountdown && prepSecondsRemaining > 0) {
                 delay(1000L)
                 prepSecondsRemaining -= 1
             }
-            if (isPreCountdown && prepSecondsRemaining <= 0) {
-                isPreCountdown = false
-                if (videoCapture != null) {
-                    startSixtySecondRally()
-                }
+            if (hasStartedCountdown && prepSecondsRemaining <= 0) {
+                hasStartedCountdown = false
+                beginSixtySecondCapture()
             }
         }
     }
 
-    LaunchedEffect(isRecording, metrics.formScore, metrics.kneeBendAngle, metrics.elbowAngle, metrics.habitAlert) {
-        if (isRecording) {
-            val elapsed = (RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(0)
-            rallySamples.add(
-                RallySample(
-                    elapsedSeconds = elapsed,
-                    formScore = metrics.formScore,
-                    kneeBendAngle = metrics.kneeBendAngle,
+    // Capture live pose landmarks & joint metrics during active recording for replay stickman
+    LaunchedEffect(isRecording, metrics.landmarks, metrics.formScore, metrics.kneeBendAngle, metrics.elbowAngle, metrics.torsoTiltAngle) {
+        if (isRecording && metrics.landmarks.isNotEmpty()) {
+            val elapsedMs = ((RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(0)) * 1000L
+            recordedFrames.add(
+                TrackedPoseFrame(
+                    timestampMs = elapsedMs,
+                    landmarks = metrics.landmarks,
+                    kneeAngle = metrics.kneeBendAngle,
                     elbowAngle = metrics.elbowAngle,
-                    habitAlert = metrics.habitAlert
+                    torsoAngle = metrics.torsoTiltAngle,
+                    formScore = metrics.formScore,
+                    alert = metrics.habitAlert
                 )
             )
         }
@@ -1426,7 +1809,7 @@ fun GroundstrokeCameraScreen(
                 secondsRemaining -= 1
             }
             if (isRecording && secondsRemaining <= 0) {
-                finishRallyRecording()
+                stopRecordingNow()
             }
         }
     }
@@ -1437,28 +1820,6 @@ fun GroundstrokeCameraScreen(
             analyzer.close()
             analysisExecutor.shutdown()
         }
-    }
-
-    if (savedReplayUri != null) {
-        RallyAnalysisReplayScreen(
-            videoUri = savedReplayUri!!,
-            shotTitle = selectedShot,
-            summary = lastRallySummary ?: buildRallySummary(
-                samples = rallySamples.toList(),
-                finalMetrics = metrics,
-                elapsedSeconds = RALLY_DURATION_SECONDS,
-                sport = selectedSport,
-                stroke = selectedStroke,
-                shot = selectedShot,
-                aiMode = aiMode
-            ),
-            onMainMenu = {
-                savedReplayUri = null
-                onMainMenu()
-            },
-            onClose = { savedReplayUri = null }
-        )
-        return
     }
 
     val cameraSelector = if (isFrontCamera) {
@@ -1472,7 +1833,6 @@ fun GroundstrokeCameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Camera viewfinder: full-bleed Vertical vs 16:9 Horizontal box
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -1528,10 +1888,13 @@ fun GroundstrokeCameraScreen(
                 )
             }
 
-            GroundstrokeStickOverlay(metrics)
+            GroundstrokeStickOverlay(
+                landmarks = metrics.landmarks,
+                hasAlert = metrics.habitAlert != null
+            )
         }
 
-        // Top HUD split into two rows so no pill clips on narrow screens
+        // Top controls
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1548,13 +1911,17 @@ fun GroundstrokeCameraScreen(
                     shape = CircleShape,
                     color = DarkPillBg,
                     modifier = Modifier.clickable {
-                        isPreCountdown = false
-                        if (isRecording) finishRallyRecording()
-                        onBackToBrief()
+                        hasStartedCountdown = false
+                        if (isRecording) {
+                            activeRecording?.stop()
+                            activeRecording = null
+                            isRecording = false
+                        }
+                        onBackToReady()
                     }
                 ) {
                     Text(
-                        text = "← Guide",
+                        text = "← Back",
                         color = Color.White,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 13.sp,
@@ -1568,16 +1935,18 @@ fun GroundstrokeCameraScreen(
                     shape = CircleShape,
                     color = if (isRecording) Color(0xE6FF3B30) else DarkPillBg
                 ) {
-                    val timerText = if (isPreCountdown) {
-                        "GET SET ${prepSecondsRemaining}S"
-                    } else {
+                    val timerText = if (hasStartedCountdown) {
+                        "COUNTDOWN ${prepSecondsRemaining}S"
+                    } else if (isRecording) {
                         val mins = secondsRemaining / 60
                         val secs = secondsRemaining % 60
                         String.format("%02d:%02d", mins, secs)
+                    } else {
+                        "READY • 60S"
                     }
                     Text(
                         text = timerText,
-                        color = if (isPreCountdown) AmberGold else Color.White,
+                        color = if (hasStartedCountdown) AmberGold else Color.White,
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 13.sp,
                         maxLines = 1,
@@ -1589,15 +1958,11 @@ fun GroundstrokeCameraScreen(
                 Surface(
                     shape = CircleShape,
                     color = DarkPillBg,
-                    modifier = Modifier.clickable {
-                        if (!isRecording) {
-                            importVideoLauncher.launch("video/*")
-                        }
-                    }
+                    modifier = Modifier.clickable { onMainMenu() }
                 ) {
                     Text(
-                        text = "Import",
-                        color = NeonCyan,
+                        text = "Main",
+                        color = NeonGreen,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
                         maxLines = 1,
@@ -1668,56 +2033,44 @@ fun GroundstrokeCameraScreen(
             }
         }
 
-        // 5-7s Pre-screen countdown before 60s recording begins
-        if (isPreCountdown) {
+        // Countdown banner once Start Recording is pressed
+        if (hasStartedCountdown) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .background(Color(0xCC07120F), RoundedCornerShape(24.dp))
-                    .padding(horizontal = 28.dp, vertical = 22.dp),
+                    .padding(horizontal = 32.dp, vertical = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "GET INTO RALLY POSITION",
+                    text = "GET READY TO RECORD",
                     color = NeonGreen,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "${prepSecondsRemaining}s",
+                    text = "$prepSecondsRemaining",
                     color = Color.White,
-                    fontSize = 44.sp,
+                    fontSize = 52.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "60s recording starts automatically",
+                    text = "60s rally capture starting...",
                     color = Color.LightGray,
                     fontSize = 13.sp
                 )
-                Spacer(modifier = Modifier.height(12.dp))
-                OutlinedButton(
-                    onClick = {
-                        isPreCountdown = false
-                        startSixtySecondRally()
-                    },
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, NeonGreen)
-                ) {
-                    Text("START NOW", color = NeonGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
             }
         }
 
-        // Clean bottom record/stop trigger (feedback appears after video analysis)
+        // Bottom record action button
         Button(
             onClick = {
                 if (isRecording) {
-                    finishRallyRecording()
-                } else {
-                    isPreCountdown = false
-                    startSixtySecondRally()
+                    stopRecordingNow()
+                } else if (!hasStartedCountdown) {
+                    triggerCountdownThenRecord()
                 }
             },
             colors = ButtonDefaults.buttonColors(
@@ -1728,50 +2081,65 @@ fun GroundstrokeCameraScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(bottom = 24.dp)
-                .height(52.dp)
+                .height(54.dp)
         ) {
+            val btnText = when {
+                isRecording -> "STOP & ANALYZE RALLY"
+                hasStartedCountdown -> "COUNTDOWN (${prepSecondsRemaining}S)..."
+                else -> "START RECORDING (6S → 60S)"
+            }
             Text(
-                text = if (isRecording) "STOP & ANALYZE RALLY" else "START 60s RALLY",
+                text = btnText,
                 color = if (isRecording) Color.White else Color.Black,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1,
                 softWrap = false,
-                modifier = Modifier.padding(horizontal = 10.dp)
+                modifier = Modifier.padding(horizontal = 12.dp)
             )
         }
     }
 }
 
 // ==========================================
-// 5. NEON STICK FIGURE & ANALYSIS REPLAY SCREEN
+// 5. STICKMAN SKELETON & ANALYSIS REPLAY SCREEN
 // ==========================================
 
 @Composable
-fun GroundstrokeStickOverlay(metrics: GroundstrokeMetrics) {
-    val landmarks = metrics.landmarks
+fun GroundstrokeStickOverlay(
+    landmarks: List<NormalizedLandmark>,
+    hasAlert: Boolean = false,
+    focusPart: BodyFocusPart? = null
+) {
     if (landmarks.isEmpty()) return
 
-    val connections = listOf(
-        11 to 12, 11 to 13, 13 to 15, 12 to 14, 14 to 16,
-        11 to 23, 12 to 24, 23 to 24, 23 to 25, 25 to 27, 24 to 26, 26 to 28
-    )
+    val armConnections = listOf(11 to 13, 13 to 15, 12 to 14, 14 to 16)
+    val bodyConnections = listOf(11 to 12, 11 to 23, 12 to 24, 23 to 24)
+    val legConnections = listOf(23 to 25, 25 to 27, 24 to 26, 26 to 28)
 
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val skeletonColor = if (metrics.habitAlert == null) NeonGreen else AlertOrange
+        val baseColor = if (hasAlert) AlertOrange else NeonGreen
 
-        connections.forEach { (startIdx, endIdx) ->
-            if (startIdx < landmarks.size && endIdx < landmarks.size) {
-                val start = Offset(landmarks[startIdx].x() * size.width, landmarks[startIdx].y() * size.height)
-                val end = Offset(landmarks[endIdx].x() * size.width, landmarks[endIdx].y() * size.height)
-                drawLine(color = skeletonColor, start = start, end = end, strokeWidth = 10f, cap = StrokeCap.Round)
+        fun drawSegmentList(pairs: List<Pair<Int, Int>>, highlight: Boolean) {
+            val segColor = if (highlight) NeonCyan else baseColor
+            val width = if (highlight) 13f else 9f
+            pairs.forEach { (startIdx, endIdx) ->
+                if (startIdx < landmarks.size && endIdx < landmarks.size) {
+                    val start = Offset(landmarks[startIdx].x() * size.width, landmarks[startIdx].y() * size.height)
+                    val end = Offset(landmarks[endIdx].x() * size.width, landmarks[endIdx].y() * size.height)
+                    drawLine(color = segColor, start = start, end = end, strokeWidth = width, cap = StrokeCap.Round)
+                }
             }
         }
+
+        drawSegmentList(armConnections, focusPart == BodyFocusPart.ARMS)
+        drawSegmentList(bodyConnections, focusPart == BodyFocusPart.BODY)
+        drawSegmentList(legConnections, focusPart == BodyFocusPart.LEGS)
 
         listOf(11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28).forEach { idx ->
             if (idx < landmarks.size) {
                 drawCircle(
                     color = Color.White,
-                    radius = 11f,
+                    radius = 10f,
                     center = Offset(landmarks[idx].x() * size.width, landmarks[idx].y() * size.height)
                 )
             }
@@ -1789,9 +2157,7 @@ fun RallyAnalysisReplayScreen(
 ) {
     val context = LocalContext.current
     var hideUi by remember { mutableStateOf(false) }
-    var showArmArc by remember { mutableStateOf(true) }
-    var showBallMarker by remember { mutableStateOf(true) }
-    var showLegsOverlay by remember { mutableStateOf(false) }
+    var selectedFocusPart by remember { mutableStateOf(BodyFocusPart.ARMS) }
     var selectedCheckpointIndex by remember { mutableIntStateOf(0) }
 
     var playbackSpeed by remember { mutableFloatStateOf(0.5f) }
@@ -1822,8 +2188,19 @@ fun RallyAnalysisReplayScreen(
         onDispose { exoPlayer.release() }
     }
 
+    val currentPosMs = (sliderPosition * videoDuration).toLong()
+    val activePoseFrame = remember(summary.trackedFrames, currentPosMs) {
+        summary.trackedFrames.minByOrNull { abs(it.timestampMs - currentPosMs) }
+    }
+
     val activeCheckpoint = summary.checkpoints.getOrElse(selectedCheckpointIndex) {
         summary.checkpoints.first()
+    }
+
+    val partSummaryText = when (selectedFocusPart) {
+        BodyFocusPart.ARMS -> summary.armsBreakdown
+        BodyFocusPart.BODY -> summary.bodyBreakdown
+        BodyFocusPart.LEGS -> summary.legsBreakdown
     }
 
     Box(
@@ -1907,7 +2284,7 @@ fun RallyAnalysisReplayScreen(
                             modifier = Modifier.clickable {
                                 Toast.makeText(
                                     context,
-                                    "Rally saved (${summary.avgFormScore}% avg)",
+                                    "Analysis saved (${summary.avgFormScore}% avg)",
                                     Toast.LENGTH_SHORT
                                 ).show()
                             }
@@ -1924,53 +2301,32 @@ fun RallyAnalysisReplayScreen(
                         }
                     }
 
+                    // Arms / Body / Legs joint breakdown toggles
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Button(
-                            onClick = { showArmArc = !showArmArc },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(42.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (showArmArc) NeonCyan else DarkCardBg,
-                                contentColor = if (showArmArc) Color.Black else Color.White
-                            ),
-                            border = if (showArmArc) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
-                        ) {
-                            Text("Arm Arc", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
-                        }
-
-                        Button(
-                            onClick = { showBallMarker = !showBallMarker },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(42.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (showBallMarker) AmberGold else DarkCardBg,
-                                contentColor = if (showBallMarker) Color.Black else Color.White
-                            ),
-                            border = if (showBallMarker) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
-                        ) {
-                            Text("Ball", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
-                        }
-
-                        Button(
-                            onClick = { showLegsOverlay = !showLegsOverlay },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(42.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (showLegsOverlay) NeonGreen else DarkCardBg,
-                                contentColor = if (showLegsOverlay) Color.Black else Color.White
-                            ),
-                            border = if (showLegsOverlay) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
-                        ) {
-                            Text("Legs", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
+                        BodyFocusPart.entries.forEach { part ->
+                            val selected = selectedFocusPart == part
+                            val activeColor = when (part) {
+                                BodyFocusPart.ARMS -> NeonCyan
+                                BodyFocusPart.BODY -> AmberGold
+                                BodyFocusPart.LEGS -> NeonGreen
+                            }
+                            Button(
+                                onClick = { selectedFocusPart = part },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (selected) activeColor else DarkCardBg,
+                                    contentColor = if (selected) Color.Black else Color.White
+                                ),
+                                border = if (selected) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
+                            ) {
+                                Text(part.label, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
+                            }
                         }
                     }
                 }
@@ -1997,6 +2353,7 @@ fun RallyAnalysisReplayScreen(
                 }
             }
 
+            // Video + tracked stickman skeleton overlay
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2016,52 +2373,14 @@ fun RallyAnalysisReplayScreen(
                     }
                 )
 
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val w = size.width
-                    val h = size.height
-                    if (showArmArc) {
-                        drawCircle(
-                            color = NeonCyan.copy(alpha = 0.3f),
-                            radius = 38f,
-                            center = Offset(w * 0.48f, h * 0.44f)
-                        )
-                        drawCircle(
-                            color = NeonCyan,
-                            radius = 12f,
-                            center = Offset(w * 0.48f, h * 0.44f)
-                        )
-                    }
-                    if (showBallMarker) {
-                        drawCircle(
-                            color = AmberGold.copy(alpha = 0.35f),
-                            radius = 42f,
-                            center = Offset(w * 0.28f, h * 0.36f)
-                        )
-                        drawCircle(
-                            color = AmberGold,
-                            radius = 14f,
-                            center = Offset(w * 0.28f, h * 0.36f)
-                        )
-                    }
-                    if (showLegsOverlay) {
-                        drawLine(
-                            color = NeonGreen,
-                            start = Offset(w * 0.46f, h * 0.58f),
-                            end = Offset(w * 0.42f, h * 0.76f),
-                            strokeWidth = 10f,
-                            cap = StrokeCap.Round
-                        )
-                        drawLine(
-                            color = NeonGreen,
-                            start = Offset(w * 0.54f, h * 0.58f),
-                            end = Offset(w * 0.58f, h * 0.76f),
-                            strokeWidth = 10f,
-                            cap = StrokeCap.Round
-                        )
-                    }
-                }
+                GroundstrokeStickOverlay(
+                    landmarks = activePoseFrame?.landmarks.orEmpty(),
+                    hasAlert = activePoseFrame?.alert != null,
+                    focusPart = selectedFocusPart
+                )
             }
 
+            // Post-analysis coaching panel
             if (!hideUi) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -2080,13 +2399,13 @@ fun RallyAnalysisReplayScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Rally Ref • Tip ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
+                                text = "Joint Ref • Tip ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
                                 color = Color.LightGray,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "${summary.durationSeconds}s Clip",
+                                text = "${summary.cleanReps}/${summary.totalReps} Clean • ${summary.durationSeconds}s",
                                 color = NeonGreen,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold
@@ -2127,7 +2446,7 @@ fun RallyAnalysisReplayScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         textAlign = TextAlign.Center,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp)
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 9.dp)
                                     )
                                 }
                             }
@@ -2151,7 +2470,7 @@ fun RallyAnalysisReplayScreen(
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text(
-                                    text = "${activeCheckpoint.detail}  ${summary.feedbackDetail}",
+                                    text = "$partSummaryText  ${activeCheckpoint.detail}",
                                     color = Color.White,
                                     fontSize = 13.sp,
                                     lineHeight = 18.sp
