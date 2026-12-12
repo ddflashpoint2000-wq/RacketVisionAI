@@ -74,6 +74,7 @@ import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.util.Optional
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -2241,12 +2242,13 @@ private fun interpolatePoseFrame(
             isLandmarkConfident(b) -> b.visibility().orElse(1f)
             else -> 0f
         }
+        val pres = minOf(a.presence().orElse(1f), b.presence().orElse(1f))
         NormalizedLandmark.create(
             a.x() + (b.x() - a.x()) * t,
             a.y() + (b.y() - a.y()) * t,
             a.z() + (b.z() - a.z()) * t,
-            vis,
-            minOf(a.presence().orElse(1f), b.presence().orElse(1f))
+            Optional.of(vis),
+            Optional.of(pres)
         )
     }
 
