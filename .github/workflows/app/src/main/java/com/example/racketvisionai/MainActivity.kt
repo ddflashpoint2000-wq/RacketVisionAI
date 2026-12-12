@@ -88,7 +88,7 @@ import kotlin.math.roundToInt
 private const val PRE_RALLY_SECONDS = 6
 private const val RALLY_DURATION_SECONDS = 60
 private const val MAX_ANALYZED_VIDEO_FRAMES = 240
-private const val MIN_LANDMARK_CONFIDENCE = 0.45f
+private const val MIN_LANDMARK_CONFIDENCE = 0.25f
 
 private val NeonGreen = Color(0xFF00E676)
 private val NeonCyan = Color(0xFF00E5FF)
@@ -425,17 +425,6 @@ fun buildRallySummary(
     )
 }
 
-private fun rotateBitmapIfNeeded(source: Bitmap, rotationDegrees: Int): Bitmap {
-    val normRot = ((rotationDegrees % 360) + 360) % 360
-    if (normRot == 0) return source
-    val matrix = Matrix().apply { postRotate(normRot.toFloat()) }
-    val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
-    if (rotated !== source) {
-        source.recycle()
-    }
-    return rotated
-}
-
 suspend fun analyzeVideoFileForPose(
     context: Context,
     videoUri: Uri,
@@ -456,18 +445,6 @@ suspend fun analyzeVideoFileForPose(
         durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
             ?.toLongOrNull()?.coerceAtLeast(500L) ?: 1000L
 
-        val rotationDeg = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-            ?.toIntOrNull() ?: 0
-        val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-            ?.toFloatOrNull() ?: 0f
-        val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-            ?.toFloatOrNull() ?: 0f
-
-        if (rawW > 0f && rawH > 0f) {
-            val normRot = ((rotationDeg % 360) + 360) % 360
-            aspectRatio = if (normRot == 90 || normRot == 270) rawH / rawW else rawW / rawH
-        }
-
         val baseOptions = BaseOptions.builder()
             .setModelAssetPath("pose_landmarker_lite.task")
             .build()
@@ -475,25 +452,24 @@ suspend fun analyzeVideoFileForPose(
             .setBaseOptions(baseOptions)
             .setRunningMode(RunningMode.VIDEO)
             .setNumPoses(1)
-            .setMinPoseDetectionConfidence(0.45f)
-            .setMinTrackingConfidence(0.45f)
+            .setMinPoseDetectionConfidence(0.35f)
+            .setMinTrackingConfidence(0.35f)
             .build()
         landmarker = PoseLandmarker.createFromOptions(context, options)
 
         val stepMs = max(200L, durationMs / MAX_ANALYZED_VIDEO_FRAMES)
         var posMs = 0L
         while (posMs <= durationMs && tracked.size < MAX_ANALYZED_VIDEO_FRAMES) {
-            val rawFrame = retriever.getFrameAtTime(
+            val frameBitmap = retriever.getFrameAtTime(
                 posMs * 1000L,
                 MediaMetadataRetriever.OPTION_CLOSEST
             )
-            if (rawFrame != null) {
-                val uprightFrame = rotateBitmapIfNeeded(rawFrame, rotationDeg)
+            if (frameBitmap != null) {
                 try {
-                    if (aspectRatio <= 0f && uprightFrame.width > 0 && uprightFrame.height > 0) {
-                        aspectRatio = uprightFrame.width.toFloat() / uprightFrame.height.toFloat()
+                    if (aspectRatio <= 0f && frameBitmap.width > 0 && frameBitmap.height > 0) {
+                        aspectRatio = frameBitmap.width.toFloat() / frameBitmap.height.toFloat()
                     }
-                    val mpImage = BitmapImageBuilder(uprightFrame).build()
+                    val mpImage = BitmapImageBuilder(frameBitmap).build()
                     val res = landmarker.detectForVideo(mpImage, posMs)
                     val pose = res.landmarks().firstOrNull()
                     if (pose != null && pose.size >= 29) {
@@ -512,7 +488,7 @@ suspend fun analyzeVideoFileForPose(
                         )
                     }
                 } finally {
-                    uprightFrame.recycle()
+                    frameBitmap.recycle()
                 }
             }
             posMs += stepMs
