@@ -78,7 +78,6 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 // ==========================================
@@ -87,6 +86,8 @@ import kotlin.math.roundToInt
 
 private const val PRE_RALLY_SECONDS = 6
 private const val RALLY_DURATION_SECONDS = 60
+private const val MAX_ANALYZED_VIDEO_FRAMES = 240
+private const val MIN_LANDMARK_CONFIDENCE = 0.45f
 
 private val NeonGreen = Color(0xFF00E676)
 private val NeonCyan = Color(0xFF00E5FF)
@@ -262,8 +263,15 @@ data class RallySummary(
     val legsBreakdown: String,
     val feedbackDetail: String,
     val checkpoints: List<RallyCheckpoint>,
-    val trackedFrames: List<TrackedPoseFrame> = emptyList()
+    val trackedFrames: List<TrackedPoseFrame> = emptyList(),
+    val videoAspectRatio: Float = 0f
 )
+
+private fun isLandmarkConfident(lm: NormalizedLandmark): Boolean {
+    val vis = lm.visibility().orElse(1f)
+    val pres = lm.presence().orElse(1f)
+    return vis >= MIN_LANDMARK_CONFIDENCE && pres >= MIN_LANDMARK_CONFIDENCE
+}
 
 fun calculateJointAngle(a: NormalizedLandmark, b: NormalizedLandmark, c: NormalizedLandmark): Double {
     val radians = atan2((c.y() - b.y()).toDouble(), (c.x() - b.x()).toDouble()) -
@@ -337,7 +345,8 @@ fun buildRallySummary(
     sport: RacketSport,
     stroke: StrokeType,
     shot: String,
-    aiMode: AiMode
+    aiMode: AiMode,
+    videoAspectRatio: Float = 0f
 ): RallySummary {
     val safeDuration = durationSeconds.coerceAtLeast(1)
     val avgScore = if (frames.isEmpty()) fallbackMetrics.formScore else frames.map { it.formScore }.average().roundToInt()
@@ -369,7 +378,9 @@ fun buildRallySummary(
     val bodyText = "Body (${avgTorso}°): ${if (avgTorso in 140..178) "Balanced trunk/hip alignment during rotation" else "Keep torso steady as you rotate"}."
     val legsText = "Legs (${avgKnee}°): ${if (avgKnee <= 138) "Active knee bend loading power" else "Bend knees deeper to load legs"}."
 
-    val detail = if (topAlert != null) {
+    val detail = if (frames.isEmpty()) {
+        "[${aiMode.shortLabel}] No clear full-body pose detected in ${safeDuration}s ($sport • $shot). Try filming full body in bright light."
+    } else if (topAlert != null) {
         "[${aiMode.shortLabel}] Top focus: $topAlert ($alertCount frames). Avg form $avgScore% across ${frames.size} tracked frames."
     } else {
         "[${aiMode.shortLabel}] Avg form $avgScore% across ${frames.size} tracked frames in ${safeDuration}s ($sport • $shot)."
@@ -408,8 +419,20 @@ fun buildRallySummary(
         legsBreakdown = legsText,
         feedbackDetail = detail,
         checkpoints = checkpoints,
-        trackedFrames = frames
+        trackedFrames = frames,
+        videoAspectRatio = videoAspectRatio
     )
+}
+
+private fun rotateBitmapIfNeeded(source: Bitmap, rotationDegrees: Int): Bitmap {
+    val normRot = ((rotationDegrees % 360) + 360) % 360
+    if (normRot == 0) return source
+    val matrix = Matrix().apply { postRotate(normRot.toFloat()) }
+    val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    if (rotated !== source) {
+        source.recycle()
+    }
+    return rotated
 }
 
 suspend fun analyzeVideoFileForPose(
@@ -424,12 +447,25 @@ suspend fun analyzeVideoFileForPose(
     val retriever = MediaMetadataRetriever()
     val tracked = mutableListOf<TrackedPoseFrame>()
     var durationMs = 1000L
+    var aspectRatio = 0f
 
     var landmarker: PoseLandmarker? = null
     try {
         retriever.setDataSource(context, videoUri)
         durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
             ?.toLongOrNull()?.coerceAtLeast(500L) ?: 1000L
+
+        val rotationDeg = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+            ?.toIntOrNull() ?: 0
+        val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+            ?.toFloatOrNull() ?: 0f
+        val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+            ?.toFloatOrNull() ?: 0f
+
+        if (rawW > 0f && rawH > 0f) {
+            val normRot = ((rotationDeg % 360) + 360) % 360
+            aspectRatio = if (normRot == 90 || normRot == 270) rawH / rawW else rawW / rawH
+        }
 
         val baseOptions = BaseOptions.builder()
             .setModelAssetPath("pose_landmarker_lite.task")
@@ -438,38 +474,45 @@ suspend fun analyzeVideoFileForPose(
             .setBaseOptions(baseOptions)
             .setRunningMode(RunningMode.VIDEO)
             .setNumPoses(1)
-            .setMinPoseDetectionConfidence(0.4f)
-            .setMinTrackingConfidence(0.4f)
+            .setMinPoseDetectionConfidence(0.45f)
+            .setMinTrackingConfidence(0.45f)
             .build()
         landmarker = PoseLandmarker.createFromOptions(context, options)
 
-        val stepMs = 200L
+        val stepMs = max(200L, durationMs / MAX_ANALYZED_VIDEO_FRAMES)
         var posMs = 0L
-        while (posMs <= durationMs && tracked.size < 220) {
-            val frameBitmap = retriever.getFrameAtTime(
+        while (posMs <= durationMs && tracked.size < MAX_ANALYZED_VIDEO_FRAMES) {
+            val rawFrame = retriever.getFrameAtTime(
                 posMs * 1000L,
                 MediaMetadataRetriever.OPTION_CLOSEST
             )
-            if (frameBitmap != null) {
-                val mpImage = BitmapImageBuilder(frameBitmap).build()
-                val res = landmarker.detectForVideo(mpImage, posMs)
-                val pose = res.landmarks().firstOrNull()
-                if (pose != null && pose.size >= 29) {
-                    val angles = evaluatePoseLandmarks(pose, isLeftHanded)
-                    val (score, alert) = angles.toScore(pose, sport, isLeftHanded)
-                    tracked.add(
-                        TrackedPoseFrame(
-                            timestampMs = posMs,
-                            landmarks = pose,
-                            kneeAngle = angles.first,
-                            elbowAngle = angles.second,
-                            torsoAngle = angles.third,
-                            formScore = score,
-                            alert = alert
+            if (rawFrame != null) {
+                val uprightFrame = rotateBitmapIfNeeded(rawFrame, rotationDeg)
+                try {
+                    if (aspectRatio <= 0f && uprightFrame.width > 0 && uprightFrame.height > 0) {
+                        aspectRatio = uprightFrame.width.toFloat() / uprightFrame.height.toFloat()
+                    }
+                    val mpImage = BitmapImageBuilder(uprightFrame).build()
+                    val res = landmarker.detectForVideo(mpImage, posMs)
+                    val pose = res.landmarks().firstOrNull()
+                    if (pose != null && pose.size >= 29) {
+                        val angles = evaluatePoseLandmarks(pose, isLeftHanded)
+                        val (score, alert) = angles.toScore(pose, sport, isLeftHanded)
+                        tracked.add(
+                            TrackedPoseFrame(
+                                timestampMs = posMs,
+                                landmarks = pose,
+                                kneeAngle = angles.first,
+                                elbowAngle = angles.second,
+                                torsoAngle = angles.third,
+                                formScore = score,
+                                alert = alert
+                            )
                         )
-                    )
+                    }
+                } finally {
+                    uprightFrame.recycle()
                 }
-                frameBitmap.recycle()
             }
             posMs += stepMs
         }
@@ -495,7 +538,8 @@ suspend fun analyzeVideoFileForPose(
         sport = sport,
         stroke = stroke,
         shot = shot,
-        aiMode = aiMode
+        aiMode = aiMode,
+        videoAspectRatio = aspectRatio
     )
 }
 
@@ -550,20 +594,27 @@ class GroundstrokeAnalyzer(
     }
 
     fun analyzeFrame(imageProxy: ImageProxy) {
-        val frameTime = SystemClock.uptimeMillis()
-        val bitmap = imageProxy.toBitmap()
-        val matrix = Matrix().apply {
-            postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
-            if (isFrontCamera) {
-                postScale(-1f, 1f)
+        try {
+            val frameTime = SystemClock.uptimeMillis()
+            val rawBitmap = imageProxy.toBitmap()
+            val matrix = Matrix().apply {
+                postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
+                if (isFrontCamera) {
+                    postScale(-1f, 1f)
+                }
             }
+            val rotatedBitmap = Bitmap.createBitmap(
+                rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true
+            )
+            if (rotatedBitmap !== rawBitmap) {
+                rawBitmap.recycle()
+            }
+            val mpImage = BitmapImageBuilder(rotatedBitmap).build()
+            poseLandmarker?.detectAsync(mpImage, frameTime)
+        } catch (_: Exception) {
+        } finally {
+            imageProxy.close()
         }
-        val rotatedBitmap = Bitmap.createBitmap(
-            bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
-        )
-        val mpImage = BitmapImageBuilder(rotatedBitmap).build()
-        poseLandmarker?.detectAsync(mpImage, frameTime)
-        imageProxy.close()
     }
 
     private fun processPoseResult(result: PoseLandmarkerResult) {
@@ -1689,12 +1740,21 @@ fun GroundstrokeCameraScreen(
         analyzer.isFrontCamera = isFrontCamera
     }
 
+    fun cleanupRecordingState() {
+        hasStartedCountdown = false
+        activeRecording?.stop()
+        activeRecording = null
+        isRecording = false
+    }
+
     fun beginSixtySecondCapture() {
         val capture = videoCapture ?: return
         if (isRecording) return
         recordedFrames.clear()
         analyzer.resetRallyStats()
         secondsRemaining = RALLY_DURATION_SECONDS
+
+        val liveAspectRatio = if (orientation == FilmingOrientation.VERTICAL) 9f / 16f else 16f / 9f
 
         val contentValues = ContentValues().apply {
             put(
@@ -1722,7 +1782,8 @@ fun GroundstrokeCameraScreen(
                         sport = selectedSport,
                         stroke = selectedStroke,
                         shot = selectedShot,
-                        aiMode = aiMode
+                        aiMode = aiMode,
+                        videoAspectRatio = liveAspectRatio
                     )
                     onRecordingAnalyzed(uri, summary)
                 }
@@ -1734,13 +1795,6 @@ fun GroundstrokeCameraScreen(
         if (isRecording || hasStartedCountdown) return
         prepSecondsRemaining = PRE_RALLY_SECONDS
         hasStartedCountdown = true
-    }
-
-    fun stopRecordingNow() {
-        activeRecording?.stop()
-        activeRecording = null
-        isRecording = false
-        hasStartedCountdown = false
     }
 
     LaunchedEffect(hasStartedCountdown) {
@@ -1781,14 +1835,14 @@ fun GroundstrokeCameraScreen(
                 secondsRemaining -= 1
             }
             if (isRecording && secondsRemaining <= 0) {
-                stopRecordingNow()
+                cleanupRecordingState()
             }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            activeRecording?.stop()
+            cleanupRecordingState()
             analyzer.close()
             analysisExecutor.shutdown()
         }
@@ -1882,12 +1936,7 @@ fun GroundstrokeCameraScreen(
                     shape = CircleShape,
                     color = DarkPillBg,
                     modifier = Modifier.clickable {
-                        hasStartedCountdown = false
-                        if (isRecording) {
-                            activeRecording?.stop()
-                            activeRecording = null
-                            isRecording = false
-                        }
+                        cleanupRecordingState()
                         onBackToReady()
                     }
                 ) {
@@ -1929,7 +1978,10 @@ fun GroundstrokeCameraScreen(
                 Surface(
                     shape = CircleShape,
                     color = DarkPillBg,
-                    modifier = Modifier.clickable { onMainMenu() }
+                    modifier = Modifier.clickable {
+                        cleanupRecordingState()
+                        onMainMenu()
+                    }
                 ) {
                     Text(
                         text = "Main",
@@ -2037,7 +2089,7 @@ fun GroundstrokeCameraScreen(
         Button(
             onClick = {
                 if (isRecording) {
-                    stopRecordingNow()
+                    cleanupRecordingState()
                 } else if (!hasStartedCountdown) {
                     triggerCountdownThenRecord()
                 }
@@ -2116,6 +2168,7 @@ fun GroundstrokeStickOverlay(
         fun mapPoint(idx: Int): Offset? {
             if (idx !in landmarks.indices) return null
             val lm = landmarks[idx]
+            if (!isLandmarkConfident(lm)) return null
             val nx = lm.x().coerceIn(0f, 1f)
             val ny = lm.y().coerceIn(0f, 1f)
             return Offset(
@@ -2169,7 +2222,7 @@ private fun interpolatePoseFrame(
     if (frames.size == 1 || posMs <= frames.first().timestampMs) return frames.first()
     if (posMs >= frames.last().timestampMs) return frames.last()
 
-    var nextIdx = frames.indexOfFirst { it.timestampMs >= posMs }
+    val nextIdx = frames.indexOfFirst { it.timestampMs >= posMs }
     if (nextIdx <= 0) return frames.first()
     val prev = frames[nextIdx - 1]
     val next = frames[nextIdx]
@@ -2181,10 +2234,19 @@ private fun interpolatePoseFrame(
     }
 
     val blendedLandmarks = prev.landmarks.zip(next.landmarks).map { (a, b) ->
+        val vis = when {
+            isLandmarkConfident(a) && isLandmarkConfident(b) ->
+                a.visibility().orElse(1f) + (b.visibility().orElse(1f) - a.visibility().orElse(1f)) * t
+            isLandmarkConfident(a) -> a.visibility().orElse(1f)
+            isLandmarkConfident(b) -> b.visibility().orElse(1f)
+            else -> 0f
+        }
         NormalizedLandmark.create(
             a.x() + (b.x() - a.x()) * t,
             a.y() + (b.y() - a.y()) * t,
-            a.z() + (b.z() - a.z()) * t
+            a.z() + (b.z() - a.z()) * t,
+            vis,
+            minOf(a.presence().orElse(1f), b.presence().orElse(1f))
         )
     }
 
@@ -2215,7 +2277,7 @@ fun RallyAnalysisReplayScreen(
     var playbackSpeed by remember { mutableFloatStateOf(0.5f) }
     var sliderPosition by remember { mutableFloatStateOf(0f) }
     var videoDuration by remember { mutableLongStateOf(1L) }
-    var videoAspectRatio by remember { mutableFloatStateOf(0f) }
+    var videoAspectRatio by remember { mutableFloatStateOf(summary.videoAspectRatio) }
 
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
@@ -2231,7 +2293,7 @@ fun RallyAnalysisReplayScreen(
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
-                    val rot = videoSize.unappliedRotationDegrees
+                    val rot = ((videoSize.unappliedRotationDegrees % 360) + 360) % 360
                     val rawRatio = videoSize.width.toFloat() / videoSize.height.toFloat()
                     videoAspectRatio = if (rot == 90 || rot == 270) 1f / rawRatio else rawRatio
                 }
@@ -2247,10 +2309,13 @@ fun RallyAnalysisReplayScreen(
     LaunchedEffect(exoPlayer) {
         while (true) {
             if (exoPlayer.duration > 0) {
-                videoDuration = exoPlayer.duration
-                sliderPosition = exoPlayer.currentPosition.toFloat() / videoDuration
+                val dur = exoPlayer.duration
+                videoDuration = dur
+                if (exoPlayer.isPlaying || sliderPosition == 0f) {
+                    sliderPosition = (exoPlayer.currentPosition.toFloat() / dur).coerceIn(0f, 1f)
+                }
             }
-            delay(40L)
+            delay(50L)
         }
     }
 
@@ -2261,12 +2326,6 @@ fun RallyAnalysisReplayScreen(
 
     val activeCheckpoint = summary.checkpoints.getOrElse(selectedCheckpointIndex) {
         summary.checkpoints.first()
-    }
-
-    val partSummaryText = when (selectedFocusPart) {
-        BodyFocusPart.ARMS -> summary.armsBreakdown
-        BodyFocusPart.BODY -> summary.bodyBreakdown
-        BodyFocusPart.LEGS -> summary.legsBreakdown
     }
 
     val shortShotLabel = remember(shotTitle) {
@@ -2289,8 +2348,8 @@ fun RallyAnalysisReplayScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2309,7 +2368,7 @@ fun RallyAnalysisReplayScreen(
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                             )
                         }
 
@@ -2328,7 +2387,7 @@ fun RallyAnalysisReplayScreen(
                                 textAlign = TextAlign.Center,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
                             )
                         }
 
@@ -2344,7 +2403,7 @@ fun RallyAnalysisReplayScreen(
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                             )
                         }
 
@@ -2366,7 +2425,7 @@ fun RallyAnalysisReplayScreen(
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                             )
                         }
                     }
@@ -2386,15 +2445,16 @@ fun RallyAnalysisReplayScreen(
                                 onClick = { selectedFocusPart = part },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(40.dp),
-                                shape = RoundedCornerShape(14.dp),
+                                    .height(36.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = if (selected) activeColor else DarkCardBg,
                                     contentColor = if (selected) Color.Black else Color.White
                                 ),
                                 border = if (selected) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
                             ) {
-                                Text(part.label, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
+                                Text(part.label, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
                             }
                         }
                     }
@@ -2452,14 +2512,14 @@ fun RallyAnalysisReplayScreen(
             if (!hideUi) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
                     color = Color(0xF00B1412),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2480,7 +2540,7 @@ fun RallyAnalysisReplayScreen(
                             )
                         }
 
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2514,20 +2574,20 @@ fun RallyAnalysisReplayScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         textAlign = TextAlign.Center,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 7.dp)
                                     )
                                 }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
 
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(12.dp),
                             color = Color(0xFF10231F)
                         ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
+                            Column(modifier = Modifier.padding(10.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Box(
                                         modifier = Modifier
@@ -2538,17 +2598,17 @@ fun RallyAnalysisReplayScreen(
                                     Text(
                                         text = activeCheckpoint.detail,
                                         color = Color.White,
-                                        fontSize = 13.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
-                                        lineHeight = 18.sp
+                                        lineHeight = 16.sp
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(6.dp))
+                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "$partSummaryText  ${summary.feedbackDetail}",
+                                    text = summary.feedbackDetail,
                                     color = Color.LightGray,
-                                    fontSize = 12.sp,
-                                    lineHeight = 16.sp
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp
                                 )
                             }
                         }
@@ -2580,7 +2640,7 @@ fun RallyAnalysisReplayScreen(
                                     },
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(40.dp),
+                                        .height(38.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.buttonColors(
