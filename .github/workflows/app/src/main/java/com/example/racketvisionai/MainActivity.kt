@@ -344,10 +344,6 @@ private fun Triple<Int, Int, Int>.toScore(
     }
 }
 
-/**
- * Evaluates 12 distinct movement checks across Swing Path, Body Action, and Leg Loading
- * so feedback adapts to what is actually happening in each clip instead of repeating static text.
- */
 fun buildRallySummary(
     frames: List<TrackedPoseFrame>,
     fallbackMetrics: GroundstrokeMetrics,
@@ -361,150 +357,34 @@ fun buildRallySummary(
 ): RallySummary {
     val safeDuration = durationSeconds.coerceAtLeast(1)
     val avgScore = if (frames.isEmpty()) fallbackMetrics.formScore else frames.map { it.formScore }.average().roundToInt()
+    val avgKnee = if (frames.isEmpty()) fallbackMetrics.kneeBendAngle else frames.map { it.kneeAngle }.average().roundToInt()
+    val avgElbow = if (frames.isEmpty()) fallbackMetrics.elbowAngle else frames.map { it.elbowAngle }.average().roundToInt()
+    val avgTorso = if (frames.isEmpty()) fallbackMetrics.torsoTiltAngle else frames.map { it.torsoAngle }.average().roundToInt()
 
-    val shoulderIdx = if (isLeftHanded) 11 else 12
-    val oppShoulderIdx = if (isLeftHanded) 12 else 11
-    val elbowIdx = if (isLeftHanded) 13 else 14
-    val wristIdx = if (isLeftHanded) 15 else 16
-    val hipIdx = if (isLeftHanded) 23 else 24
-    val oppHipIdx = if (isLeftHanded) 24 else 23
-    val kneeIdx = if (isLeftHanded) 25 else 26
-    val ankleIdx = if (isLeftHanded) 27 else 28
-    val oppAnkleIdx = if (isLeftHanded) 28 else 27
+    val alerts = frames.mapNotNull { it.alert }
+    val topAlert = alerts.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: fallbackMetrics.habitAlert
 
-    val validFrames = frames.filter { it.landmarks.size >= 29 }
-
-    // --- 4 SWING PATH CHECKS ---
-    // 1. Backswing wind-up size (wrist travelling too far behind hip)
-    val backswingTooBig = validFrames.count { f ->
-        val diff = if (isLeftHanded) f.landmarks[wristIdx].x() - f.landmarks[hipIdx].x()
-        else f.landmarks[hipIdx].x() - f.landmarks[wristIdx].x()
-        diff > 0.14f
-    } > max(1, validFrames.size / 6)
-
-    // 2. Hitting-arm extension through contact
-    val avgElbow = if (validFrames.isEmpty()) fallbackMetrics.elbowAngle
-    else validFrames.map { it.elbowAngle }.average().roundToInt()
-    val armCramped = avgElbow < 112
-
-    // 3. Contact point out in front vs late/jammed
-    val contactTooLate = validFrames.count { f ->
-        val wristY = f.landmarks[wristIdx].y()
-        val shoulderY = f.landmarks[shoulderIdx].y()
-        wristY > shoulderY + 0.14f
-    } > max(1, validFrames.size / 4)
-
-    // 4. High/clean follow-through finish
-    val lowFinish = validFrames.count { f ->
-        f.landmarks[wristIdx].y() > f.landmarks[hipIdx].y() + 0.08f
-    } > max(1, validFrames.size / 3)
-
-    // --- 4 BODY ACTION CHECKS ---
-    // 5. Shoulder turn / unit rotation
-    val shoulderSpanSamples = validFrames.map { f ->
-        abs(f.landmarks[shoulderIdx].x() - f.landmarks[oppShoulderIdx].x())
-    }
-    val shoulderRange = if (shoulderSpanSamples.isEmpty()) 0.1f
-    else (shoulderSpanSamples.max() - shoulderSpanSamples.min())
-    val flatShoulders = shoulderRange < 0.045f
-
-    // 6. Opening up chest/hips too early
-    val earlyOpen = validFrames.count { f ->
-        val sSpan = abs(f.landmarks[shoulderIdx].x() - f.landmarks[oppShoulderIdx].x())
-        val hSpan = abs(f.landmarks[hipIdx].x() - f.landmarks[oppHipIdx].x())
-        sSpan > 0.16f && hSpan > 0.14f
-    } > max(1, validFrames.size / 4)
-
-    // 7. Torso/posture stability
-    val avgTorso = if (validFrames.isEmpty()) fallbackMetrics.torsoTiltAngle
-    else validFrames.map { it.torsoAngle }.average().roundToInt()
-    val torsoLeaning = avgTorso !in 142..176
-
-    // 8. Hip-to-shoulder separation / balance
-    val hipDrift = if (validFrames.isEmpty()) 0.05f
-    else validFrames.map { f ->
-        abs(f.landmarks[hipIdx].x() - f.landmarks[shoulderIdx].x())
-    }.average().toFloat()
-    val hipOffLine = hipDrift > 0.12f
-
-    // --- 4 LEG LOADING CHECKS ---
-    // 9. Knee bend depth (loading vs standing tall)
-    val avgKnee = if (validFrames.isEmpty()) fallbackMetrics.kneeBendAngle
-    else validFrames.map { it.kneeAngle }.average().roundToInt()
-    val kneesTooStraight = avgKnee > 142
-
-    // 10. Active knee dip / coil during rally
-    val kneeRange = if (validFrames.isEmpty()) 12
-    else (validFrames.maxOf { it.kneeAngle } - validFrames.minOf { it.kneeAngle })
-    val staticLegs = kneeRange < 10
-
-    // 11. Forward / into-court weight shift
-    val forwardShift = if (validFrames.isEmpty()) 0.06f
-    else validFrames.map { f ->
-        abs(f.landmarks[hipIdx].y() - f.landmarks[ankleIdx].y())
-    }.average().toFloat()
-    val flatWeightTransfer = forwardShift < 0.18f
-
-    // 12. Base / stance width
-    val stanceWidth = if (validFrames.isEmpty()) 0.14f
-    else validFrames.map { f ->
-        abs(f.landmarks[ankleIdx].x() - f.landmarks[oppAnkleIdx].x())
-    }.average().toFloat()
-    val narrowBase = stanceWidth < 0.06f
-
-    val swingNeedsWork = backswingTooBig || armCramped || contactTooLate || lowFinish
-    val bodyNeedsWork = flatShoulders || earlyOpen || torsoLeaning || hipOffLine
-    val legsNeedsWork = kneesTooStraight || staticLegs || flatWeightTransfer || narrowBase
+    val swingNeedsWork = avgElbow !in 115..165 || topAlert?.contains("swing", ignoreCase = true) == true
+    val bodyNeedsWork = avgTorso !in 142..176
+    val legsNeedsWork = avgKnee > 138 || topAlert?.contains("knee", ignoreCase = true) == true || topAlert?.contains("leg", ignoreCase = true) == true
 
     val swingTip = when {
-        backswingTooBig && (sport == RacketSport.PADEL || sport == RacketSport.PICKLEBALL) ->
-            "Cut the backswing short—keep your racket in front of your body instead of winding back far."
-        backswingTooBig ->
-            "Trim the backswing slightly so you can catch the ball cleanly out in front."
-        armCramped ->
-            "Let your hitting arm extend more smoothly through contact instead of staying tight to your chest."
-        contactTooLate ->
-            "Meet the ball earlier out in front of your body rather than letting it get behind you."
-        lowFinish ->
-            "Brush up and finish higher so the ball clears the net with safer margin."
-        else ->
-            "Swing path stays controlled and smooth through contact—keep that rhythm."
+        topAlert != null && topAlert.contains("swing", ignoreCase = true) -> topAlert
+        swingNeedsWork -> "Keep the swing path smooth and out in front—avoid an overly big wind-up."
+        else -> "Swing path looks clean and smooth through contact."
     }
 
-    val bodyTip = when {
-        earlyOpen ->
-            "Hold your shoulder turn a beat longer before spinning your chest open toward the net."
-        flatShoulders ->
-            "Turn your shoulders more actively with each shot so your upper body helps drive the ball."
-        torsoLeaning ->
-            "Stay taller through your core instead of leaning forward or tipping sideways as you swing."
-        hipOffLine ->
-            "Keep your hips centered under your shoulders so you stay balanced on recovery."
-        else ->
-            "Body rotation and posture look steady—good balance between shots."
+    val bodyTip = if (bodyNeedsWork) {
+        "Steady your body rotation so you don't open up or lean off-balance too early."
+    } else {
+        "Body action and balance look steady through the shot."
     }
 
     val legsTip = when {
-        kneesTooStraight ->
-            "Bend your knees a bit deeper on preparation to load power from the ground up."
-        staticLegs ->
-            "Add more bounce and knee bend between shots instead of staying locked in one height."
-        narrowBase ->
-            "Widen your stance slightly so you have a stronger base when changing direction."
-        flatWeightTransfer ->
-            "Push through your legs into the shot to get more easy pace without muscling the ball."
-        else ->
-            "Leg loading and base look active—good work staying low and ready."
+        topAlert != null && (topAlert.contains("knee", ignoreCase = true) || topAlert.contains("leg", ignoreCase = true)) -> topAlert
+        legsNeedsWork -> "Sit into your legs a bit lower to load power and stay balanced."
+        else -> "Leg loading and stance look active and balanced."
     }
-
-    val seekSwing = if (validFrames.isNotEmpty() && backswingTooBig) {
-        val hitIdx = validFrames.indexOfFirst { f ->
-            val diff = if (isLeftHanded) f.landmarks[wristIdx].x() - f.landmarks[hipIdx].x()
-            else f.landmarks[hipIdx].x() - f.landmarks[wristIdx].x()
-            diff > 0.14f
-        }
-        if (hitIdx >= 0) (hitIdx.toFloat() / validFrames.size).coerceIn(0.05f, 0.9f) else 0.25f
-    } else 0.25f
 
     val checkpoints = listOf(
         RallyCheckpoint(
@@ -512,7 +392,7 @@ fun buildRallySummary(
             tabLabel = "1. Swing Path",
             detail = swingTip,
             needsImprovement = swingNeedsWork,
-            seekFraction = seekSwing
+            seekFraction = 0.25f
         ),
         RallyCheckpoint(
             part = BodyFocusPart.BODY,
@@ -2972,12 +2852,28 @@ fun RallyAnalysisReplayScreen(
                     }
                 }
             } else {
-                Box(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    Slider(
+                        value = sliderPosition.coerceIn(0f, 1f),
+                        onValueChange = { fraction ->
+                            sliderPosition = fraction
+                            exoPlayer.pause()
+                            exoPlayer.seekTo((fraction * videoDuration).toLong())
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = NeonGreen,
+                            activeTrackColor = NeonGreen
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
                     Surface(
                         shape = CircleShape,
                         color = if (isPlaying) AlertOrange else NeonGreen,
