@@ -1,12 +1,17 @@
 package com.example.racketvisionai
 
 import android.Manifest
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
+import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -53,6 +58,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -89,6 +95,7 @@ import kotlin.math.roundToInt
 // ==========================================
 
 private const val PRE_RALLY_SECONDS = 6
+private const val HOLD_LOCK_MAX_MS = 1800L
 private const val RALLY_DURATION_SECONDS = 60
 private const val MAX_ANALYZED_VIDEO_FRAMES = 96
 private const val MIN_LANDMARK_CONFIDENCE = 0.25f
@@ -165,6 +172,39 @@ data class ShotBriefInfo(
     val ballPath: String,
     val aiCheckpoints: String
 )
+
+private fun Context.findActivity(): Activity? {
+    var ctx: Context? = this
+    while (ctx is android.content.ContextWrapper) {
+        if (ctx is Activity) return ctx
+        ctx = ctx.baseContext
+    }
+    return null
+}
+
+private fun playCourtBleep(isStartTone: Boolean) {
+    Thread {
+        var generator: ToneGenerator? = null
+        try {
+            generator = ToneGenerator(AudioManager.STREAM_ALARM, ToneGenerator.MAX_VOLUME)
+            if (isStartTone) {
+                generator.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 320)
+                Thread.sleep(360)
+            } else {
+                generator.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
+                Thread.sleep(260)
+                generator.startTone(ToneGenerator.TONE_PROP_BEEP2, 260)
+                Thread.sleep(280)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                generator?.release()
+            } catch (_: Exception) {
+            }
+        }
+    }.start()
+}
 
 fun shotsFor(sport: RacketSport, stroke: StrokeType, backhandStyle: BackhandStyle): List<String> {
     return when (sport) {
@@ -333,6 +373,19 @@ private fun isLandmarkConfident(lm: NormalizedLandmark): Boolean {
     return vis >= MIN_LANDMARK_CONFIDENCE && pres >= MIN_LANDMARK_CONFIDENCE
 }
 
+private fun isRacketHeldUpPose(pose: List<NormalizedLandmark>, isLeftHanded: Boolean): Boolean {
+    if (pose.size < 17) return false
+    val shoulderIdx = if (isLeftHanded) 11 else 12
+    val elbowIdx = if (isLeftHanded) 13 else 14
+    val wristIdx = if (isLeftHanded) 15 else 16
+    val shoulder = pose[shoulderIdx]
+    val wrist = pose[wristIdx]
+    if (!isLandmarkConfident(shoulder) || !isLandmarkConfident(wrist)) return false
+    val wristAtOrAboveShoulder = wrist.y() <= shoulder.y() + 0.06f
+    val elbowVisible = isLandmarkConfident(pose[elbowIdx])
+    return wristAtOrAboveShoulder && elbowVisible
+}
+
 fun calculateJointAngle(a: NormalizedLandmark, b: NormalizedLandmark, c: NormalizedLandmark): Double {
     val radians = atan2((c.y() - b.y()).toDouble(), (c.x() - b.x()).toDouble()) -
             atan2((a.y() - b.y()).toDouble(), (a.x() - b.x()).toDouble())
@@ -368,11 +421,9 @@ private fun detectShotPhase(
 
     val leftAnkle = pose[27]
     val rightAnkle = pose[28]
-    val highestAnkleY = minOf(leftAnkle.y(), rightAnkle.y())
     val lowestAnkleY = maxOf(leftAnkle.y(), rightAnkle.y())
     val ankleGap = abs(leftAnkle.y() - rightAnkle.y())
 
-    // Only flag Mid-Air when BOTH feet clearly leave the ground relative to adjacent frames
     if (localFloorAnkleY != null && (localFloorAnkleY - lowestAnkleY) > 0.055f && ankleGap < 0.04f) {
         return ShotPhase.MID_AIR
     }
@@ -390,17 +441,14 @@ private fun detectShotPhase(
     val domWrist = if (isLeftHanded) pose[15] else pose[16]
     val wristReachX = abs(domWrist.x() - domShoulder.x()) / bodyHeight
 
-    // Fully turned sideways to the net
     if (normShoulderSpan < 0.16f) {
         return ShotPhase.SIDE_ON
     }
 
-    // Open stance: wide feet relative to body height with chest/hips squared toward net
     if (normStanceWidth > 0.42f && normShoulderSpan >= 0.24f) {
         return ShotPhase.OPEN_STANCE
     }
 
-    // Unit / shoulder turn: shoulders coiled partially sideways or racket arm extended back/out
     if (normShoulderSpan in 0.16f..0.25f || (wristReachX > 0.36f && hipSpan > 0.04f)) {
         return ShotPhase.TURN
     }
@@ -1000,11 +1048,22 @@ fun RacketVisionApp() {
     var selectedStroke by remember { mutableStateOf(StrokeType.FOREHAND) }
     var selectedShot by remember { mutableStateOf("TOPSPIN FOREHAND") }
     var backhandStyle by remember { mutableStateOf(BackhandStyle.ONE_HANDED) }
+    var filmingOrientation by remember { mutableStateOf(FilmingOrientation.VERTICAL) }
 
     var replayUri by remember { mutableStateOf<Uri?>(null) }
     var replaySummary by remember { mutableStateOf<RallySummary?>(null) }
     var isAnalyzingImported by remember { mutableStateOf(false) }
     var analysisProgress by remember { mutableStateOf(AnalysisProgressState()) }
+
+    LaunchedEffect(currentRoute, filmingOrientation, replayUri) {
+        val act = context.findActivity() ?: return@LaunchedEffect
+        val shouldRotate = currentRoute == AppRoute.CAMERA_RALLY || replayUri != null
+        act.requestedOrientation = if (shouldRotate && filmingOrientation == FilmingOrientation.HORIZONTAL) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
 
     val handLabel = if (isLeftHanded) "Left-Handed" else "Right-Handed"
 
@@ -1048,7 +1107,9 @@ fun RacketVisionApp() {
             videoUri = replayUri!!,
             shotTitle = selectedShot,
             summary = replaySummary!!,
+            filmingOrientation = filmingOrientation,
             onMainMenu = {
+                filmingOrientation = FilmingOrientation.VERTICAL
                 replayUri = null
                 replaySummary = null
                 currentRoute = AppRoute.START_HAND_AI
@@ -1141,8 +1202,16 @@ fun RacketVisionApp() {
             backhandStyle = backhandStyle,
             isLeftHanded = isLeftHanded,
             aiMode = aiMode,
-            onBackToReady = { currentRoute = AppRoute.RALLY_READY },
-            onMainMenu = { currentRoute = AppRoute.START_HAND_AI },
+            orientation = filmingOrientation,
+            onOrientationChange = { filmingOrientation = it },
+            onBackToReady = {
+                filmingOrientation = FilmingOrientation.VERTICAL
+                currentRoute = AppRoute.RALLY_READY
+            },
+            onMainMenu = {
+                filmingOrientation = FilmingOrientation.VERTICAL
+                currentRoute = AppRoute.START_HAND_AI
+            },
             onRecordingAnalyzed = { uri, summary ->
                 replayUri = uri
                 replaySummary = summary
@@ -1889,7 +1958,7 @@ private fun RallyStartOrImportScreen(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "6s countdown starts only after pressing Start Recording",
+                    text = "6s countdown → hold racket/paddle to lock → bleep + 60s capture",
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 14.sp,
                     textAlign = TextAlign.Center
@@ -1912,7 +1981,7 @@ private fun RallyStartOrImportScreen(
                     )
                 ) {
                     Text(
-                        text = "START RECORDING (6S COUNTDOWN + 60S)",
+                        text = "START RECORDING (6S → LOCK → 60S)",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
@@ -2027,7 +2096,7 @@ private fun AnalyzingProgressScreen(
 }
 
 // ==========================================
-// 4. MAIN RECORDING SCREEN (6S COUNTDOWN -> 60S RALLY)
+// 4. MAIN RECORDING SCREEN (6S -> HOLD LOCK -> BLEEP + 60S)
 // ==========================================
 
 @Composable
@@ -2038,6 +2107,8 @@ fun GroundstrokeCameraScreen(
     backhandStyle: BackhandStyle,
     isLeftHanded: Boolean,
     aiMode: AiMode,
+    orientation: FilmingOrientation,
+    onOrientationChange: (FilmingOrientation) -> Unit,
     onBackToReady: () -> Unit,
     onMainMenu: () -> Unit,
     onRecordingAnalyzed: (Uri, RallySummary) -> Unit
@@ -2047,10 +2118,11 @@ fun GroundstrokeCameraScreen(
 
     var metrics by remember { mutableStateOf(GroundstrokeMetrics()) }
     var isFrontCamera by remember { mutableStateOf(false) }
-    var orientation by remember { mutableStateOf(FilmingOrientation.VERTICAL) }
 
     var hasStartedCountdown by remember { mutableStateOf(false) }
     var prepSecondsRemaining by remember { mutableIntStateOf(PRE_RALLY_SECONDS) }
+    var isHoldingLock by remember { mutableStateOf(false) }
+    var trackingLocked by remember { mutableStateOf(false) }
 
     var isRecording by remember { mutableStateOf(false) }
     var secondsRemaining by remember { mutableIntStateOf(RALLY_DURATION_SECONDS) }
@@ -2077,6 +2149,8 @@ fun GroundstrokeCameraScreen(
 
     fun cleanupRecordingState() {
         hasStartedCountdown = false
+        isHoldingLock = false
+        trackingLocked = false
         activeRecording?.stop()
         activeRecording = null
         isRecording = false
@@ -2103,6 +2177,8 @@ fun GroundstrokeCameraScreen(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         ).setContentValues(contentValues).build()
 
+        playCourtBleep(isStartTone = true)
+
         activeRecording = capture.output
             .prepareRecording(context, outputOptions)
             .withAudioEnabled()
@@ -2128,7 +2204,8 @@ fun GroundstrokeCameraScreen(
     }
 
     fun triggerCountdownThenRecord() {
-        if (isRecording || hasStartedCountdown) return
+        if (isRecording || hasStartedCountdown || isHoldingLock) return
+        trackingLocked = false
         prepSecondsRemaining = PRE_RALLY_SECONDS
         hasStartedCountdown = true
     }
@@ -2142,7 +2219,33 @@ fun GroundstrokeCameraScreen(
             }
             if (hasStartedCountdown && prepSecondsRemaining <= 0) {
                 hasStartedCountdown = false
-                beginSixtySecondCapture()
+                isHoldingLock = true
+            }
+        }
+    }
+
+    LaunchedEffect(isHoldingLock) {
+        if (isHoldingLock) {
+            val startedAt = SystemClock.elapsedRealtime()
+            var lockedAt: Long? = null
+            while (isHoldingLock) {
+                val pose = metrics.landmarks
+                val hasPose = pose.size >= 29
+                val heldUp = isRacketHeldUpPose(pose, isLeftHanded)
+                if (hasPose && heldUp) {
+                    trackingLocked = true
+                    if (lockedAt == null) lockedAt = SystemClock.elapsedRealtime()
+                } else if (hasPose && lockedAt == null) {
+                    trackingLocked = true
+                }
+                val now = SystemClock.elapsedRealtime()
+                val holdElapsed = lockedAt?.let { now - it } ?: 0L
+                if ((lockedAt != null && holdElapsed >= 750L) || (now - startedAt >= HOLD_LOCK_MAX_MS)) {
+                    isHoldingLock = false
+                    beginSixtySecondCapture()
+                    break
+                }
+                delay(80L)
             }
         }
     }
@@ -2173,6 +2276,7 @@ fun GroundstrokeCameraScreen(
                 secondsRemaining -= 1
             }
             if (isRecording && secondsRemaining <= 0) {
+                playCourtBleep(isStartTone = false)
                 cleanupRecordingState()
             }
         }
@@ -2293,18 +2397,19 @@ fun GroundstrokeCameraScreen(
                     shape = CircleShape,
                     color = if (isRecording) Color(0xE6FF3B30) else DarkPillBg
                 ) {
-                    val timerText = if (hasStartedCountdown) {
-                        "COUNTDOWN ${prepSecondsRemaining}S"
-                    } else if (isRecording) {
-                        val mins = secondsRemaining / 60
-                        val secs = secondsRemaining % 60
-                        String.format("%02d:%02d", mins, secs)
-                    } else {
-                        "READY • 60S"
+                    val timerText = when {
+                        hasStartedCountdown -> "COUNTDOWN ${prepSecondsRemaining}S"
+                        isHoldingLock -> "LOCKING TRACKING..."
+                        isRecording -> {
+                            val mins = secondsRemaining / 60
+                            val secs = secondsRemaining % 60
+                            String.format("%02d:%02d", mins, secs)
+                        }
+                        else -> "READY • 60S"
                     }
                     Text(
                         text = timerText,
-                        color = if (hasStartedCountdown) AmberGold else Color.White,
+                        color = if (hasStartedCountdown || isHoldingLock) AmberGold else Color.White,
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 13.sp,
                         maxLines = 1,
@@ -2373,11 +2478,12 @@ fun GroundstrokeCameraScreen(
                         shape = CircleShape,
                         color = if (orientation == FilmingOrientation.HORIZONTAL) NeonGreen else DarkPillBg,
                         modifier = Modifier.clickable {
-                            orientation = if (orientation == FilmingOrientation.VERTICAL) {
+                            val next = if (orientation == FilmingOrientation.VERTICAL) {
                                 FilmingOrientation.HORIZONTAL
                             } else {
                                 FilmingOrientation.VERTICAL
                             }
+                            onOrientationChange(next)
                         }
                     ) {
                         Text(
@@ -2417,9 +2523,38 @@ fun GroundstrokeCameraScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "60s rally capture starting...",
+                    text = "Hold racket/paddle up next for bleep + 60s",
                     color = Color.LightGray,
-                    fontSize = 13.sp
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+        } else if (isHoldingLock) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .background(Color(0xD907120F), RoundedCornerShape(24.dp))
+                    .border(1.5.dp, if (trackingLocked) NeonGreen else NeonCyan, RoundedCornerShape(24.dp))
+                    .padding(horizontal = 28.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = if (trackingLocked) "TRACKING LOCKED" else "HOLD RACKET / PADDLE UP",
+                    color = if (trackingLocked) NeonGreen else NeonCyan,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (trackingLocked) {
+                        "Bleep + 60s rally starting..."
+                    } else {
+                        "Hold steady so tracking locks before the bleep"
+                    },
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
                 )
             }
         }
@@ -2427,8 +2562,9 @@ fun GroundstrokeCameraScreen(
         Button(
             onClick = {
                 if (isRecording) {
+                    playCourtBleep(isStartTone = false)
                     cleanupRecordingState()
-                } else if (!hasStartedCountdown) {
+                } else if (!hasStartedCountdown && !isHoldingLock) {
                     triggerCountdownThenRecord()
                 }
             },
@@ -2444,8 +2580,9 @@ fun GroundstrokeCameraScreen(
         ) {
             val btnText = when {
                 isRecording -> "STOP & ANALYZE RALLY"
+                isHoldingLock -> "HOLD UP TO LOCK..."
                 hasStartedCountdown -> "COUNTDOWN (${prepSecondsRemaining}S)..."
-                else -> "START RECORDING (6S → 60S)"
+                else -> "START RECORDING (6S → LOCK → 60S)"
             }
             Text(
                 text = btnText,
@@ -2677,10 +2814,15 @@ fun RallyAnalysisReplayScreen(
     videoUri: Uri,
     shotTitle: String,
     summary: RallySummary,
+    filmingOrientation: FilmingOrientation = FilmingOrientation.VERTICAL,
     onMainMenu: () -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isLandscapeScreen = configuration.screenWidthDp > configuration.screenHeightDp ||
+        filmingOrientation == FilmingOrientation.HORIZONTAL
+
     var hideUi by remember { mutableStateOf(false) }
     var selectedFocusPart by remember { mutableStateOf(BodyFocusPart.ARMS) }
 
@@ -2783,6 +2925,452 @@ fun RallyAnalysisReplayScreen(
         }
     }
 
+    @Composable
+    fun TopBarSection() {
+        if (!hideUi) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = DarkPillBg,
+                        modifier = Modifier.clickable { onMainMenu() }
+                    ) {
+                        Text(
+                            text = "Main",
+                            color = NeonGreen,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = CircleShape,
+                        color = DarkPillBg,
+                        modifier = Modifier.clickable { onClose() }
+                    ) {
+                        Text(
+                            text = "← Back",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    Surface(
+                        shape = CircleShape,
+                        color = DarkPillBg,
+                        modifier = Modifier.clickable { hideUi = true }
+                    ) {
+                        Text(
+                            text = "Hide UI",
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = CircleShape,
+                        color = NeonGreen,
+                        modifier = Modifier.clickable {
+                            Toast.makeText(
+                                context,
+                                "Analysis saved (${summary.avgFormScore}% avg)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    ) {
+                        Text(
+                            text = "Save",
+                            color = Color.Black,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    BodyFocusPart.entries.forEach { part ->
+                        val selected = selectedFocusPart == part
+                        val accent = focusAccentColor(part)
+
+                        Button(
+                            onClick = { selectFocusAndSeek(part) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (selected) accent else DarkCardBg,
+                                contentColor = if (selected) Color.Black else Color.White
+                            ),
+                            border = BorderStroke(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) accent else accent.copy(alpha = 0.55f)
+                            )
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .background(
+                                            if (selected) Color.Black else accent,
+                                            CircleShape
+                                        )
+                                )
+                                Text(
+                                    text = part.label,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    BodyFocusPart.entries.forEach { part ->
+                        val selected = selectedFocusPart == part
+                        val accent = focusAccentColor(part)
+                        Surface(
+                            shape = CircleShape,
+                            color = if (selected) accent else DarkPillBg,
+                            border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
+                            modifier = Modifier.clickable { selectFocusAndSeek(part) }
+                        ) {
+                            Text(
+                                text = part.compactLabel,
+                                color = if (selected) Color.Black else Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = CircleShape,
+                    color = DarkPillBg,
+                    modifier = Modifier.clickable { hideUi = false }
+                ) {
+                    Text(
+                        text = "Show UI",
+                        color = NeonGreen,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    fun VideoPane(modifier: Modifier) {
+        Box(modifier = modifier) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        player = exoPlayer
+                        useController = false
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                }
+            )
+
+            GroundstrokeStickOverlay(
+                landmarks = activePoseFrame?.landmarks.orEmpty(),
+                hasAlert = activePoseFrame?.alert != null,
+                focusPart = selectedFocusPart,
+                highlightNeedsWork = partNeedsWork,
+                videoAspectRatio = videoAspectRatio
+            )
+        }
+    }
+
+    @Composable
+    fun ControlsPane(modifier: Modifier = Modifier) {
+        if (!hideUi) {
+            Surface(
+                modifier = modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(
+                    topStart = if (isLandscapeScreen) 16.dp else 22.dp,
+                    topEnd = if (isLandscapeScreen) 16.dp else 22.dp,
+                    bottomStart = if (isLandscapeScreen) 16.dp else 0.dp,
+                    bottomEnd = if (isLandscapeScreen) 16.dp else 0.dp
+                ),
+                color = Color(0xF00B1412),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Coaching Check • ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
+                            color = Color.LightGray,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Phase: $livePhaseLabel",
+                            color = focusAccentColor(selectedFocusPart),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        summary.checkpoints.forEach { cp ->
+                            val selected = cp.part == selectedFocusPart
+                            val accent = focusAccentColor(cp.part)
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        selectFocusAndSeek(cp.part, cp.seekFraction)
+                                    },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) accent else DarkCardBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) accent else accent.copy(alpha = 0.45f)
+                                )
+                            ) {
+                                Text(
+                                    text = cp.tabLabel,
+                                    color = if (selected) Color.Black else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    val accent = focusAccentColor(selectedFocusPart)
+                    val dotColor = if (partNeedsWork) AlertOrange else accent
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF10231F)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .background(dotColor, CircleShape)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = liveCoachingDetail,
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
+
+                    Slider(
+                        value = sliderPosition.coerceIn(0f, 1f),
+                        onValueChange = { fraction ->
+                            sliderPosition = fraction
+                            exoPlayer.pause()
+                            exoPlayer.seekTo((fraction * videoDuration).toLong())
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = NeonGreen,
+                            activeTrackColor = NeonGreen
+                        )
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isPlaying) AlertOrange else NeonGreen,
+                            modifier = Modifier
+                                .height(38.dp)
+                                .clickable { togglePlayPause() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                CompactPlayStopIcon(
+                                    isPlaying = isPlaying,
+                                    tint = Color.Black
+                                )
+                                Text(
+                                    text = if (isPlaying) "Pause" else "Play",
+                                    color = Color.Black,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        listOf(0.25f to "0.25x", 0.5f to "0.5x", 1.0f to "1.0x").forEach { (speed, label) ->
+                            val selected = abs(playbackSpeed - speed) < 0.01f
+                            Button(
+                                onClick = {
+                                    playbackSpeed = speed
+                                    exoPlayer.playbackParameters = PlaybackParameters(speed)
+                                    exoPlayer.play()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (selected) NeonGreen else DarkCardBg,
+                                    contentColor = if (selected) Color.Black else Color.White
+                                ),
+                                border = if (selected) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Column(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Slider(
+                    value = sliderPosition.coerceIn(0f, 1f),
+                    onValueChange = { fraction ->
+                        sliderPosition = fraction
+                        exoPlayer.pause()
+                        exoPlayer.seekTo((fraction * videoDuration).toLong())
+                    },
+                    colors = SliderDefaults.colors(
+                        thumbColor = NeonGreen,
+                        activeTrackColor = NeonGreen
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Surface(
+                    shape = CircleShape,
+                    color = if (isPlaying) AlertOrange else NeonGreen,
+                    modifier = Modifier
+                        .height(42.dp)
+                        .clickable { togglePlayPause() }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CompactPlayStopIcon(
+                            isPlaying = isPlaying,
+                            tint = Color.Black
+                        )
+                        Text(
+                            text = if (isPlaying) "Stop" else "Play",
+                            color = Color.Black,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -2795,439 +3383,35 @@ fun RallyAnalysisReplayScreen(
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            if (!hideUi) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = DarkPillBg,
-                            modifier = Modifier.clickable { onMainMenu() }
-                        ) {
-                            Text(
-                                text = "Main",
-                                color = NeonGreen,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                            )
-                        }
+            TopBarSection()
 
-                        Surface(
-                            shape = CircleShape,
-                            color = DarkPillBg,
-                            modifier = Modifier.clickable { onClose() }
-                        ) {
-                            Text(
-                                text = "← Back",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.weight(1f))
-
-                        Surface(
-                            shape = CircleShape,
-                            color = DarkPillBg,
-                            modifier = Modifier.clickable { hideUi = true }
-                        ) {
-                            Text(
-                                text = "Hide UI",
-                                color = Color.White,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                            )
-                        }
-
-                        Surface(
-                            shape = CircleShape,
-                            color = NeonGreen,
-                            modifier = Modifier.clickable {
-                                Toast.makeText(
-                                    context,
-                                    "Analysis saved (${summary.avgFormScore}% avg)",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        ) {
-                            Text(
-                                text = "Save",
-                                color = Color.Black,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        BodyFocusPart.entries.forEach { part ->
-                            val selected = selectedFocusPart == part
-                            val accent = focusAccentColor(part)
-
-                            Button(
-                                onClick = { selectFocusAndSeek(part) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(36.dp),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (selected) accent else DarkCardBg,
-                                    contentColor = if (selected) Color.Black else Color.White
-                                ),
-                                border = BorderStroke(
-                                    width = if (selected) 1.5.dp else 1.dp,
-                                    color = if (selected) accent else accent.copy(alpha = 0.55f)
-                                )
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .background(
-                                                if (selected) Color.Black else accent,
-                                                CircleShape
-                                            )
-                                    )
-                                    Text(
-                                        text = part.label,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
+            if (isLandscapeScreen) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .weight(1f)
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        BodyFocusPart.entries.forEach { part ->
-                            val selected = selectedFocusPart == part
-                            val accent = focusAccentColor(part)
-                            Surface(
-                                shape = CircleShape,
-                                color = if (selected) accent else DarkPillBg,
-                                border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
-                                modifier = Modifier.clickable { selectFocusAndSeek(part) }
-                            ) {
-                                Text(
-                                    text = part.compactLabel,
-                                    color = if (selected) Color.Black else Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    Surface(
-                        shape = CircleShape,
-                        color = DarkPillBg,
-                        modifier = Modifier.clickable { hideUi = false }
-                    ) {
-                        Text(
-                            text = "Show UI",
-                            color = NeonGreen,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            player = exoPlayer
-                            useController = false
-                            layoutParams = FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                        }
-                    }
-                )
-
-                GroundstrokeStickOverlay(
-                    landmarks = activePoseFrame?.landmarks.orEmpty(),
-                    hasAlert = activePoseFrame?.alert != null,
-                    focusPart = selectedFocusPart,
-                    highlightNeedsWork = partNeedsWork,
-                    videoAspectRatio = videoAspectRatio
-                )
-            }
-
-            if (!hideUi) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-                    color = Color(0xF00B1412),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
-                ) {
-                    Column(
+                    VideoPane(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Coaching Check • ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
-                                color = Color.LightGray,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Phase: $livePhaseLabel",
-                                color = focusAccentColor(selectedFocusPart),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            summary.checkpoints.forEach { cp ->
-                                val selected = cp.part == selectedFocusPart
-                                val accent = focusAccentColor(cp.part)
-                                Surface(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable {
-                                            selectFocusAndSeek(cp.part, cp.seekFraction)
-                                        },
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = if (selected) accent else DarkCardBg,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (selected) accent else accent.copy(alpha = 0.45f)
-                                    )
-                                ) {
-                                    Text(
-                                        text = cp.tabLabel,
-                                        color = if (selected) Color.Black else Color.White,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 7.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        val accent = focusAccentColor(selectedFocusPart)
-                        val dotColor = if (partNeedsWork) AlertOrange else accent
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFF10231F)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .background(dotColor, CircleShape)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = liveCoachingDetail,
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    lineHeight = 16.sp
-                                )
-                            }
-                        }
-
-                        Slider(
-                            value = sliderPosition.coerceIn(0f, 1f),
-                            onValueChange = { fraction ->
-                                sliderPosition = fraction
-                                exoPlayer.pause()
-                                exoPlayer.seekTo((fraction * videoDuration).toLong())
-                            },
-                            colors = SliderDefaults.colors(
-                                thumbColor = NeonGreen,
-                                activeTrackColor = NeonGreen
-                            )
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (isPlaying) AlertOrange else NeonGreen,
-                                modifier = Modifier
-                                    .height(38.dp)
-                                    .clickable { togglePlayPause() }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    CompactPlayStopIcon(
-                                        isPlaying = isPlaying,
-                                        tint = Color.Black
-                                    )
-                                    Text(
-                                        text = if (isPlaying) "Pause" else "Play",
-                                        color = Color.Black,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            }
-
-                            listOf(0.25f to "0.25x", 0.5f to "0.5x", 1.0f to "1.0x").forEach { (speed, label) ->
-                                val selected = abs(playbackSpeed - speed) < 0.01f
-                                Button(
-                                    onClick = {
-                                        playbackSpeed = speed
-                                        exoPlayer.playbackParameters = PlaybackParameters(speed)
-                                        exoPlayer.play()
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(38.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (selected) NeonGreen else DarkCardBg,
-                                        contentColor = if (selected) Color.Black else Color.White
-                                    ),
-                                    border = if (selected) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
-                                ) {
-                                    Text(
-                                        text = label,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 13.sp,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            }
-                        }
-                    }
+                            .weight(1.25f)
+                            .fillMaxHeight()
+                    )
+                    ControlsPane(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
                 }
             } else {
-                Column(
+                VideoPane(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Slider(
-                        value = sliderPosition.coerceIn(0f, 1f),
-                        onValueChange = { fraction ->
-                            sliderPosition = fraction
-                            exoPlayer.pause()
-                            exoPlayer.seekTo((fraction * videoDuration).toLong())
-                        },
-                        colors = SliderDefaults.colors(
-                            thumbColor = NeonGreen,
-                            activeTrackColor = NeonGreen
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Surface(
-                        shape = CircleShape,
-                        color = if (isPlaying) AlertOrange else NeonGreen,
-                        modifier = Modifier
-                            .height(42.dp)
-                            .clickable { togglePlayPause() }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 18.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CompactPlayStopIcon(
-                                isPlaying = isPlaying,
-                                tint = Color.Black
-                            )
-                            Text(
-                                text = if (isPlaying) "Stop" else "Play",
-                                color = Color.Black,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
+                        .weight(1f)
+                )
+                ControlsPane()
             }
         }
     }
