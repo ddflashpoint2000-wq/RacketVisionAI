@@ -209,35 +209,72 @@ fun briefForShot(sport: RacketSport, stroke: StrokeType, shot: String): ShotBrie
         RacketSport.TENNIS -> when (stroke) {
             StrokeType.VOLLEY -> ShotBriefInfo(
                 displayTitle = cleanTitle,
-                racketPath = "Short punch out in front of the body with a firm, steady wrist.",
-                ballPath = "Direct, crisp ball past the net with controlled depth.",
-                aiCheckpoints = "Split-step timing, smooth forward weight shift, and contact out in front."
+                racketPath = "Continental grip; short forward punch/deflection out in front with a firm, locked wrist.",
+                ballPath = "Crisp, penetrating trajectory angled slightly downward into the open court.",
+                aiCheckpoints = "Split-step readiness, opposite-foot step into contact, and no backswing behind the shoulder."
             )
             StrokeType.FOREHAND -> ShotBriefInfo(
                 displayTitle = cleanTitle,
-                racketPath = "Low-to-high brush up through contact into a relaxed finish.",
-                ballPath = "Safe net clearance with topspin or clean depth.",
-                aiCheckpoints = "Knee bend load, early shoulder turn, and swinging out in front."
+                racketPath = "Early unit turn, low-to-high brush through contact in front of the lead hip, finishing relaxed over the shoulder.",
+                ballPath = "Safe net clearance with heavy topspin dip or clean depth.",
+                aiCheckpoints = "Knee bend load, hip-before-shoulder rotation, and contact out in front."
             )
             StrokeType.BACKHAND -> ShotBriefInfo(
                 displayTitle = cleanTitle,
-                racketPath = "Smooth shoulder turn with a clean low-to-high lift or slice path.",
-                ballPath = "Steady cross-court or down-the-line flight over the net.",
-                aiCheckpoints = "Front shoulder turn, balanced leg load, and smooth follow-through."
+                racketPath = "Full shoulder coil so the front shoulder points at the ball, swinging smoothly out in front through contact.",
+                ballPath = "Steady cross-court or down-the-line depth with controlled spin.",
+                aiCheckpoints = "Early shoulder turn, balanced stance, and smooth extension toward the target."
             )
         }
-        RacketSport.PADEL -> ShotBriefInfo(
-            displayTitle = cleanTitle,
-            racketPath = "Short, compact swing in front of your body without a big wind-up.",
-            ballPath = "Controlled flight deep into the court or off the glass.",
-            aiCheckpoints = "Low athletic stance, compact backswing, and calm wrist."
-        )
-        RacketSport.PICKLEBALL -> ShotBriefInfo(
-            displayTitle = cleanTitle,
-            racketPath = "Calm, compact shoulder-led lift with a steady wrist.",
-            ballPath = "Soft, controlled arc over the net into the kitchen.",
-            aiCheckpoints = "Low stance at the line, short swing path, and quiet hands."
-        )
+        RacketSport.PADEL -> when (stroke) {
+            StrokeType.VOLLEY -> ShotBriefInfo(
+                displayTitle = cleanTitle,
+                racketPath = "Continental grip; compact block/push out in front at chest height with a firm wrist and minimal take-back.",
+                ballPath = "Low, controlled bounce aimed at opponents' feet or deep into the corners.",
+                aiCheckpoints = "Paddle up at chest height, short punch forward, and balanced split-step base."
+            )
+            StrokeType.FOREHAND -> ShotBriefInfo(
+                displayTitle = cleanTitle,
+                racketPath = "Continental grip; turn shoulders early with a compact take-back only to hip height—no tennis loop—pushing flat toward the target.",
+                ballPath = "Controlled, flat or lightly lifted rally ball that stays off the opponents' back glass.",
+                aiCheckpoints = "Racket held up in ready position, hip-height contact in front, and quiet wrist."
+            )
+            StrokeType.BACKHAND -> ShotBriefInfo(
+                displayTitle = cleanTitle,
+                racketPath = "Continental grip; early shoulder turn with non-dominant hand guiding the throat, compact hip-high swing, and flat finish toward target.",
+                ballPath = "Deep, steady ball or high lob to reset the net.",
+                aiCheckpoints = "Sideways alignment, short backswing, and weight shifting smoothly forward."
+            )
+        }
+        RacketSport.PICKLEBALL -> when (stroke) {
+            StrokeType.VOLLEY -> ShotBriefInfo(
+                displayTitle = cleanTitle,
+                racketPath = "Continental grip; compact punch out in front at the non-volley zone line with a quiet wrist.",
+                ballPath = "Quick, low deflection aimed at the opponent's body or open gap.",
+                aiCheckpoints = "Paddle up at chest height, zero backswing loop, and balanced low stance."
+            )
+            StrokeType.FOREHAND -> if (shot.contains("DRIVE", ignoreCase = true)) {
+                ShotBriefInfo(
+                    displayTitle = cleanTitle,
+                    racketPath = "Closed sideways stance, non-dominant hand tracking the ball, back-leg load into hip rotation and a low-to-high drive.",
+                    ballPath = "Low, dipping drive that clears the net cleanly without ballooning long.",
+                    aiCheckpoints = "Sideways hip/shoulder coil, bent knees, and low-to-high follow-through."
+                )
+            } else {
+                ShotBriefInfo(
+                    displayTitle = cleanTitle,
+                    racketPath = "Continental grip; smooth pendulum lift from the shoulder with a locked wrist—no wrist flick.",
+                    ballPath = "Soft arc peaking near the net and dropping unattackably into the kitchen.",
+                    aiCheckpoints = "Low knee bend, feet set before swinging, and shoulder-led lift."
+                )
+            }
+            StrokeType.BACKHAND -> ShotBriefInfo(
+                displayTitle = cleanTitle,
+                racketPath = "Compact shoulder-led lift or roll out in front with a steady wrist and low athletic base.",
+                ballPath = "Controlled arc into the kitchen or dipping roll at the net player's feet.",
+                aiCheckpoints = "Footwork adjustment rather than reaching, quiet wrist, and balanced knees."
+            )
+        }
     }
 }
 
@@ -273,6 +310,10 @@ data class RallyCheckpoint(
 )
 
 data class RallySummary(
+    val sport: RacketSport,
+    val stroke: StrokeType,
+    val shot: String,
+    val isLeftHanded: Boolean,
     val durationSeconds: Int,
     val avgFormScore: Int,
     val swingNeedsWork: Boolean,
@@ -320,38 +361,202 @@ fun evaluatePoseLandmarks(
 
 private fun detectShotPhase(
     pose: List<NormalizedLandmark>,
-    baselineAnkleY: Float?,
+    localFloorAnkleY: Float?,
     isLeftHanded: Boolean
 ): ShotPhase {
     if (pose.size < 29) return ShotPhase.READY
 
     val leftAnkle = pose[27]
     val rightAnkle = pose[28]
-    val ankleY = maxOf(leftAnkle.y(), rightAnkle.y())
-    val stanceWidth = abs(leftAnkle.x() - rightAnkle.x())
-    val shoulderWidth = abs(pose[11].x() - pose[12].x())
+    val highestAnkleY = minOf(leftAnkle.y(), rightAnkle.y())
+    val lowestAnkleY = maxOf(leftAnkle.y(), rightAnkle.y())
+    val ankleGap = abs(leftAnkle.y() - rightAnkle.y())
 
-    if (baselineAnkleY != null && (baselineAnkleY - ankleY) > 0.045f) {
+    // Only flag Mid-Air when BOTH feet clearly leave the ground relative to adjacent frames
+    if (localFloorAnkleY != null && (localFloorAnkleY - lowestAnkleY) > 0.055f && ankleGap < 0.04f) {
         return ShotPhase.MID_AIR
     }
 
-    val shoulderIdx = if (isLeftHanded) 11 else 12
-    val wristIdx = if (isLeftHanded) 15 else 16
-    val wristHeightDiff = abs(pose[wristIdx].y() - pose[shoulderIdx].y())
+    val shoulderSpan = abs(pose[11].x() - pose[12].x())
+    val hipSpan = abs(pose[23].x() - pose[24].x())
+    val stanceWidth = abs(leftAnkle.x() - rightAnkle.x())
+    val bodyHeight = abs(((pose[11].y() + pose[12].y()) * 0.5f) - ((pose[27].y() + pose[28].y()) * 0.5f))
+        .coerceAtLeast(0.15f)
 
-    if (stanceWidth > 0.16f && shoulderWidth > 0.11f) {
-        return ShotPhase.OPEN_STANCE
-    }
+    val normShoulderSpan = shoulderSpan / bodyHeight
+    val normStanceWidth = stanceWidth / bodyHeight
 
-    if (shoulderWidth < 0.075f) {
+    val domShoulder = if (isLeftHanded) pose[11] else pose[12]
+    val domWrist = if (isLeftHanded) pose[15] else pose[16]
+    val wristReachX = abs(domWrist.x() - domShoulder.x()) / bodyHeight
+
+    // Fully turned sideways to the net
+    if (normShoulderSpan < 0.16f) {
         return ShotPhase.SIDE_ON
     }
 
-    if (shoulderWidth in 0.075f..0.13f && wristHeightDiff > 0.06f) {
+    // Open stance: wide feet relative to body height with chest/hips squared toward net
+    if (normStanceWidth > 0.42f && normShoulderSpan >= 0.24f) {
+        return ShotPhase.OPEN_STANCE
+    }
+
+    // Unit / shoulder turn: shoulders coiled partially sideways or racket arm extended back/out
+    if (normShoulderSpan in 0.16f..0.25f || (wristReachX > 0.36f && hipSpan > 0.04f)) {
         return ShotPhase.TURN
     }
 
     return ShotPhase.READY
+}
+
+fun buildCoachingTipForFrame(
+    sport: RacketSport,
+    stroke: StrokeType,
+    shot: String,
+    part: BodyFocusPart,
+    frame: TrackedPoseFrame?,
+    needsWork: Boolean
+): String {
+    val phase = frame?.phase ?: ShotPhase.READY
+    val knee = frame?.kneeAngle ?: 135
+    val elbow = frame?.elbowAngle ?: 140
+    val torso = frame?.torsoAngle ?: 155
+    val isDrive = shot.contains("DRIVE", ignoreCase = true) || shot.contains("TOPSPIN", ignoreCase = true)
+
+    return when (part) {
+        BodyFocusPart.ARMS -> when (sport) {
+            RacketSport.PADEL -> when (phase) {
+                ShotPhase.READY -> "Ready: hold the racket up at chest height in a continental grip with your non-dominant hand resting on the throat."
+                ShotPhase.TURN -> "Turn: take the racket back early only to hip height—avoid a long tennis wind-up behind your back."
+                ShotPhase.SIDE_ON -> if (elbow > 162) {
+                    "Side On: keep a slight bend in your elbow and push flat through the back of the ball out in front of your front hip."
+                } else {
+                    "Side On: compact hip-high preparation—guide the ball forward with a quiet wrist rather than flicking."
+                }
+                ShotPhase.OPEN_STANCE -> "Open Stance: keep the swing short in front of your body and finish pointing toward your target, not over your shoulder."
+                ShotPhase.MID_AIR -> "Mid-Air: keep your wrist firm and compact through contact so the ball doesn't fly long into the back glass."
+            }
+
+            RacketSport.PICKLEBALL -> when (phase) {
+                ShotPhase.READY -> "Ready: keep your paddle up at chest height in a neutral continental grip so forehand and backhand blocks are equally close."
+                ShotPhase.TURN -> if (isDrive) {
+                    "Turn: point the paddle toward the side wall with a compact backswing while your non-dominant hand tracks the incoming ball."
+                } else {
+                    "Turn: keep the backswing minimal—use a smooth shoulder pendulum with a locked wrist."
+                }
+                ShotPhase.SIDE_ON -> if (isDrive) {
+                    "Side On: accelerate low-to-high through contact in front of your lead hip and finish low so the drive dips."
+                } else {
+                    "Side On: strike the ball out in front with a slightly open paddle face and steady wrist—avoid reaching."
+                }
+                ShotPhase.OPEN_STANCE -> if (isDrive) {
+                    "Open Stance: avoid hitting drives flat-footed open—step into a closed stance when time allows for cleaner topspin."
+                } else {
+                    "Open Stance: keep your paddle out in front at the kitchen line and lift smoothly from the shoulder."
+                }
+                ShotPhase.MID_AIR -> "Mid-Air: keep a firm, quiet wrist on airborne volleys and deflect the pace downward."
+            }
+
+            RacketSport.TENNIS -> when (phase) {
+                ShotPhase.READY -> "Ready: hold the racket centered at waist-to-chest height with relaxed elbows ready to turn immediately."
+                ShotPhase.TURN -> "Turn: complete your unit shoulder turn early so the racket travels back with your torso rather than just your arm."
+                ShotPhase.SIDE_ON -> if (stroke == StrokeType.VOLLEY) {
+                    "Side On: short forward punch out in front with a firm wrist—deflect the ball rather than taking a full swing."
+                } else {
+                    "Side On: drop the racket head below the ball and brush low-to-high into contact in front of your lead hip."
+                }
+                ShotPhase.OPEN_STANCE -> "Open Stance: whip the racket smoothly up through the strike zone and finish relaxed over your opposite shoulder."
+                ShotPhase.MID_AIR -> "Mid-Air: keep your hitting arm compact and contact well in front while reaching or jumping."
+            }
+        }
+
+        BodyFocusPart.BODY -> when (sport) {
+            RacketSport.PADEL -> when (phase) {
+                ShotPhase.READY -> "Ready: keep your chest upright and balanced on the balls of your feet to react quickly off the net or glass."
+                ShotPhase.TURN -> "Turn: initiate the stroke by turning your shoulders first so your non-hitting shoulder points toward the ball."
+                ShotPhase.SIDE_ON -> "Side On: keep your torso calm and sideways—let steady upper-body rotation guide the ball instead of lunging."
+                ShotPhase.OPEN_STANCE -> "Open Stance: use an open stance only when short on time; keep your core steady so you recover fast."
+                ShotPhase.MID_AIR -> "Mid-Air: brace your torso through contact so you stay balanced when landing."
+            }
+
+            RacketSport.PICKLEBALL -> when (phase) {
+                ShotPhase.READY -> "Ready: face the net squarely with a balanced core so you don't lean sideways on dinks or blocks."
+                ShotPhase.TURN -> if (isDrive) {
+                    "Turn: coil your non-dominant shoulder toward the target and extend your free hand to prevent opening up too early."
+                } else {
+                    "Turn: stay compact through your torso—control comes from calm posture, not upper-body heave."
+                }
+                ShotPhase.SIDE_ON -> "Side On: rotate hips first, then shoulders into the strike zone while keeping your head steady over your base."
+                ShotPhase.OPEN_STANCE -> if (isDrive) {
+                    "Open Stance: open stance limits hip coil on drives—rotate your core cleanly without spinning off balance."
+                } else {
+                    "Open Stance: keep your chest facing the net on kitchen dinks and move your feet instead of leaning."
+                }
+                ShotPhase.MID_AIR -> "Mid-Air: hold your core tight while reaching so your torso stays aligned."
+            }
+
+            RacketSport.TENNIS -> when (phase) {
+                ShotPhase.READY -> "Ready: stay tall and athletic through your spine so you can coil smoothly into either wing."
+                ShotPhase.TURN -> if (torso < 142) {
+                    "Turn: keep your spine taller during the shoulder coil instead of hunching forward at the waist."
+                } else {
+                    "Turn: strong early unit turn—hips and shoulders are coiled to unwind into the ball."
+                }
+                ShotPhase.SIDE_ON -> "Side On: transfer weight smoothly from back foot to front foot while keeping your head still through contact."
+                ShotPhase.OPEN_STANCE -> "Open Stance: load your outside hip and unwind hips-before-shoulders without pulling your head off the ball."
+                ShotPhase.MID_AIR -> "Mid-Air: keep your chest balanced in the air so your rotation stays controlled."
+            }
+        }
+
+        BodyFocusPart.LEGS -> when (sport) {
+            RacketSport.PADEL -> when (phase) {
+                ShotPhase.READY -> if (knee > 152) {
+                    "Ready: bend your knees more and keep weight on the balls of your feet so you can push off quickly."
+                } else {
+                    "Ready: low, athletic knee bend with weight forward on the balls of your feet."
+                }
+                ShotPhase.TURN -> "Turn: take small adjustment steps to let the ball drop to hip height before swinging."
+                ShotPhase.SIDE_ON -> "Side On: set your feet shoulder-width apart and transfer weight smoothly from back foot to front foot."
+                ShotPhase.OPEN_STANCE -> "Open Stance: widen your base to absorb pace when stretched wide, then push straight back to position."
+                ShotPhase.MID_AIR -> "Mid-Air: land softly on the balls of your feet with bent knees to stay ready for the next ball."
+            }
+
+            RacketSport.PICKLEBALL -> when (phase) {
+                ShotPhase.READY -> if (knee > 150) {
+                    "Ready: sink lower into your knees rather than bending at your waist so you stay balanced at the kitchen."
+                } else {
+                    "Ready: solid low base with soft knees—ready to shuffle or split-step."
+                }
+                ShotPhase.TURN -> if (isDrive) {
+                    "Turn: load your weight into your back leg with both knees equally bent before driving your front foot toward the ball."
+                } else {
+                    "Turn: use quick shuffle steps to get your feet set before swinging at the dink or drop."
+                }
+                ShotPhase.SIDE_ON -> "Side On: drive upward from your legs—on third-shot drops, smooth leg lift provides the arc instead of the wrist."
+                ShotPhase.OPEN_STANCE -> "Open Stance: keep a wide, low base at the non-volley zone line so you don't reach off-balance."
+                ShotPhase.MID_AIR -> "Mid-Air: absorb the landing with soft knees to stay out of the kitchen and recover immediately."
+            }
+
+            RacketSport.TENNIS -> when (phase) {
+                ShotPhase.READY -> if (knee > 152) {
+                    "Ready: soften your knees and stay light on the balls of your feet for an explosive split-step."
+                } else {
+                    "Ready: active knee bend and wide athletic base ready for the split-step."
+                }
+                ShotPhase.TURN -> "Turn: load into your outside/back knee as you turn so your legs power the kinetic chain."
+                ShotPhase.SIDE_ON -> if (stroke == StrokeType.VOLLEY) {
+                    "Side On: step forward with your opposite foot into the volley for clean balance and control."
+                } else {
+                    "Side On: push off your back leg into your front leg as you swing through the strike zone."
+                }
+                ShotPhase.OPEN_STANCE -> if (knee > 145) {
+                    "Open Stance: sit deeper into your outside leg so you can drive upward through contact."
+                } else {
+                    "Open Stance: strong outside-leg load and upward drive through the open-stance hit."
+                }
+                ShotPhase.MID_AIR -> "Mid-Air: land balanced on bent knees to absorb the jump and recover into the court."
+            }
+        }
+    }
 }
 
 private fun Triple<Int, Int, Int>.toScore(
@@ -370,24 +575,24 @@ private fun Triple<Int, Int, Int>.toScore(
 
     return when (sport) {
         RacketSport.TENNIS -> {
-            val kneeScore = max(0, 100 - abs(kneeAngle - 120))
-            val swingScore = if (elbowAngle in 115..165) 95 else 72
+            val kneeScore = max(0, 100 - abs(kneeAngle - 125))
+            val swingScore = if (elbowAngle in 115..168) 95 else 74
             val s = ((kneeScore + swingScore) / 2).coerceIn(45, 99)
-            val alert = if (kneeAngle > 148) "Bend knees more to load legs" else null
+            val alert = if (kneeAngle > 154) "Bend knees more to load legs" else null
             s to alert
         }
         RacketSport.PADEL -> {
             val isOverSwinging = wristBehindHip > 0.14f
-            val kneeScore = max(0, 100 - abs(kneeAngle - 115))
-            val s = (if (isOverSwinging) kneeScore - 25 else kneeScore).coerceIn(40, 99)
-            val alert = if (isOverSwinging) "Keep backswing compact in front" else null
+            val kneeScore = max(0, 100 - abs(kneeAngle - 122))
+            val s = (if (isOverSwinging) kneeScore - 22 else kneeScore).coerceIn(45, 99)
+            val alert = if (isOverSwinging) "Keep backswing compact at hip height" else null
             s to alert
         }
         RacketSport.PICKLEBALL -> {
-            val isBigSwing = wristBehindHip > 0.11f || elbowAngle > 155
-            val kneeScore = max(0, 100 - abs(kneeAngle - 110))
-            val s = (if (isBigSwing) kneeScore - 25 else kneeScore).coerceIn(40, 99)
-            val alert = if (isBigSwing) "Keep swing short with steady wrist" else null
+            val isBigSwing = wristBehindHip > 0.12f || elbowAngle > 160
+            val kneeScore = max(0, 100 - abs(kneeAngle - 120))
+            val s = (if (isBigSwing) kneeScore - 22 else kneeScore).coerceIn(45, 99)
+            val alert = if (isBigSwing) "Keep swing compact with a quiet wrist" else null
             s to alert
         }
     }
@@ -411,121 +616,29 @@ fun buildRallySummary(
     val avgTorso = if (frames.isEmpty()) fallbackMetrics.torsoTiltAngle else frames.map { it.torsoAngle }.average().roundToInt()
 
     val validFrames = frames.filter { it.landmarks.size >= 29 }
-    val dominantPhase = if (validFrames.isEmpty()) {
-        ShotPhase.READY
-    } else {
-        validFrames.groupingBy { it.phase }.eachCount().maxByOrNull { it.value }?.key ?: ShotPhase.READY
+    val dominantFrame = validFrames.maxByOrNull {
+        when (it.phase) {
+            ShotPhase.SIDE_ON, ShotPhase.OPEN_STANCE -> 3
+            ShotPhase.TURN, ShotPhase.MID_AIR -> 2
+            ShotPhase.READY -> 1
+        }
     }
+    val dominantPhase = dominantFrame?.phase ?: ShotPhase.READY
 
     val alerts = frames.mapNotNull { it.alert }
     val topAlert = alerts.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: fallbackMetrics.habitAlert
 
-    val swingNeedsWork = avgElbow !in 115..165 || topAlert?.contains("swing", ignoreCase = true) == true
-    val bodyNeedsWork = avgTorso !in 142..176
-    val legsNeedsWork = avgKnee > 138 || topAlert?.contains("knee", ignoreCase = true) == true || topAlert?.contains("leg", ignoreCase = true) == true
+    val swingNeedsWork = avgElbow !in 115..168 || topAlert?.contains("swing", ignoreCase = true) == true
+    val bodyNeedsWork = avgTorso !in 140..176
+    val legsNeedsWork = avgKnee > 148 || topAlert?.contains("knee", ignoreCase = true) == true
 
-    val sportName = sport.label
-    val strokeName = stroke.label.lowercase()
+    val swingTip = buildCoachingTipForFrame(sport, stroke, shot, BodyFocusPart.ARMS, dominantFrame, swingNeedsWork)
+    val bodyTip = buildCoachingTipForFrame(sport, stroke, shot, BodyFocusPart.BODY, dominantFrame, bodyNeedsWork)
+    val legsTip = buildCoachingTipForFrame(sport, stroke, shot, BodyFocusPart.LEGS, dominantFrame, legsNeedsWork)
 
-    val swingTip = when (dominantPhase) {
-        ShotPhase.READY -> when (sport) {
-            RacketSport.PADEL -> "Padel ready: keep your racket up in front of your chest with a relaxed elbow so you react fast off the glass."
-            RacketSport.PICKLEBALL -> "Pickleball ready: hold your paddle up at chest height with a quiet wrist before the volley."
-            RacketSport.TENNIS -> "Tennis ready: keep your racket centered in front of your body with soft elbows ready to turn."
-        }
-        ShotPhase.TURN -> when (sport) {
-            RacketSport.PADEL -> "Padel turn: turn your shoulders early without a long tennis wind-up behind your back."
-            RacketSport.PICKLEBALL -> "Pickleball turn: keep the backswing small—turn from the shoulders and keep the paddle out in front."
-            RacketSport.TENNIS -> if (swingNeedsWork) {
-                "Tennis $strokeName turn: smooth out your elbow angle on the backswing so you can brush cleanly through contact."
-            } else {
-                "Tennis $strokeName turn: nice early shoulder turn—keep the racket path flowing smoothly into the strike zone."
-            }
-        }
-        ShotPhase.SIDE_ON -> when (sport) {
-            RacketSport.PADEL -> "Side-on padel $strokeName: stay compact through the hitting zone and avoid over-swinging wide."
-            RacketSport.PICKLEBALL -> "Side-on pickleball $strokeName: shorten the swing arc so you control pace rather than swinging late."
-            RacketSport.TENNIS -> if (swingNeedsWork) {
-                "Side-on tennis $strokeName: bring contact slightly further in front so your hitting arm isn't jammed."
-            } else {
-                "Side-on tennis $strokeName: clean alignment—let the racket accelerate smoothly up through the ball."
-            }
-        }
-        ShotPhase.OPEN_STANCE -> when (sport) {
-            RacketSport.PADEL -> "Open-stance padel $strokeName: keep your hitting arm compact and forward as you recover."
-            RacketSport.PICKLEBALL -> "Open-stance pickleball $strokeName: keep hands steady out in front instead of sweeping wide."
-            RacketSport.TENNIS -> if (swingNeedsWork) {
-                "Open-stance tennis $strokeName: keep your swing arc smooth and low-to-high rather than arming the ball late."
-            } else {
-                "Open-stance tennis $strokeName: strong racket acceleration through the ball from an open base."
-            }
-        }
-        ShotPhase.MID_AIR -> when (sport) {
-            RacketSport.PADEL -> "Mid-air padel shot: keep your paddle hand firm and compact while airborne so you don't lose control."
-            RacketSport.PICKLEBALL -> "Mid-air pickleball shot: keep your swing short and controlled while off the ground."
-            RacketSport.TENNIS -> "Mid-air tennis shot: stay smooth through contact without over-swinging while jumping or reaching."
-        }
-    }
-
-    val bodyTip = when (dominantPhase) {
-        ShotPhase.READY -> "Ready posture: stay tall through your core with eyes level so you can read the ball early."
-        ShotPhase.TURN -> if (bodyNeedsWork) {
-            "Turn balance: keep your upper body steady as you rotate—avoid leaning or collapsing forward early."
-        } else {
-            "Turn balance: your shoulder and torso turn looks composed as you set up the $strokeName."
-        }
-        ShotPhase.SIDE_ON -> if (bodyNeedsWork) {
-            "Side-on posture: hold your core steady rather than tipping sideways as you step into the $strokeName."
-        } else {
-            "Side-on posture: good side-on rotation—stay balanced through the hitting zone before recovering."
-        }
-        ShotPhase.OPEN_STANCE -> if (bodyNeedsWork) {
-            "Open-stance rotation: don't spin your chest open too fast—let your torso rotate under control."
-        } else {
-            "Open-stance rotation: nice hip-to-shoulder coil and control in an open stance."
-        }
-        ShotPhase.MID_AIR -> if (bodyNeedsWork) {
-            "Mid-air body control: brace your core in the air so your torso doesn't twist off-line before landing."
-        } else {
-            "Mid-air body control: steady torso alignment while airborne."
-        }
-    }
-
-    val legsTip = when (dominantPhase) {
-        ShotPhase.READY -> when (sport) {
-            RacketSport.PADEL -> "Padel ready stance: stay low on the balls of your feet so you can react fast to wall bounces."
-            RacketSport.PICKLEBALL -> "Pickleball ready stance: stay low at the kitchen line with soft knees ready to block or dink."
-            RacketSport.TENNIS -> if (legsNeedsWork) {
-                "Tennis ready stance: soften your knees slightly so you can push off quickly on the first step."
-            } else {
-                "Tennis ready stance: alert, athletic knee bend ready for the next rally ball."
-            }
-        }
-        ShotPhase.TURN -> if (legsNeedsWork) {
-            "Turn leg load: bend your knees a bit more as you turn so your legs load power for the $strokeName."
-        } else {
-            "Turn leg load: good knee bend while turning into the $strokeName."
-        }
-        ShotPhase.SIDE_ON -> if (legsNeedsWork) {
-            "Side-on footwork: sink slightly lower into your back/outside leg as you move side-on to set your base."
-        } else {
-            "Side-on footwork: solid side-on leg position supporting your balance."
-        }
-        ShotPhase.OPEN_STANCE -> if (legsNeedsWork) {
-            "Open-stance leg drive: load your outside leg a touch deeper to drive upward through the open stance."
-        } else {
-            "Open-stance leg drive: good loading on your open-stance base through contact."
-        }
-        ShotPhase.MID_AIR -> if (legsNeedsWork) {
-            "Mid-air landing: land softly with bent knees to absorb the drop and stay balanced for the next shot."
-        } else {
-            "Mid-air landing: soft, controlled leg absorption coming down from the shot."
-        }
-    }
-
-    fun seekForPhase(target: ShotPhase, defaultFrac: Float): Float {
+    fun seekForPhase(targets: List<ShotPhase>, defaultFrac: Float): Float {
         if (validFrames.isEmpty()) return defaultFrac
-        val idx = validFrames.indexOfFirst { it.phase == target }
+        val idx = validFrames.indexOfFirst { it.phase in targets }
         return if (idx >= 0) (idx.toFloat() / validFrames.size).coerceIn(0.05f, 0.92f) else defaultFrac
     }
 
@@ -536,7 +649,7 @@ fun buildRallySummary(
             phaseLabel = dominantPhase.label,
             detail = swingTip,
             needsImprovement = swingNeedsWork,
-            seekFraction = seekForPhase(dominantPhase, 0.25f)
+            seekFraction = seekForPhase(listOf(ShotPhase.SIDE_ON, ShotPhase.OPEN_STANCE, ShotPhase.TURN), 0.35f)
         ),
         RallyCheckpoint(
             part = BodyFocusPart.BODY,
@@ -544,7 +657,7 @@ fun buildRallySummary(
             phaseLabel = dominantPhase.label,
             detail = bodyTip,
             needsImprovement = bodyNeedsWork,
-            seekFraction = seekForPhase(ShotPhase.TURN, 0.55f)
+            seekFraction = seekForPhase(listOf(ShotPhase.TURN, ShotPhase.SIDE_ON), 0.55f)
         ),
         RallyCheckpoint(
             part = BodyFocusPart.LEGS,
@@ -552,11 +665,15 @@ fun buildRallySummary(
             phaseLabel = dominantPhase.label,
             detail = legsTip,
             needsImprovement = legsNeedsWork,
-            seekFraction = seekForPhase(ShotPhase.OPEN_STANCE, 0.80f)
+            seekFraction = seekForPhase(listOf(ShotPhase.READY, ShotPhase.OPEN_STANCE, ShotPhase.SIDE_ON), 0.20f)
         )
     )
 
     return RallySummary(
+        sport = sport,
+        stroke = stroke,
+        shot = shot,
+        isLeftHanded = isLeftHanded,
         durationSeconds = safeDuration,
         avgFormScore = avgScore,
         swingNeedsWork = swingNeedsWork,
@@ -599,7 +716,7 @@ suspend fun analyzeVideoFileForPose(
     onProgress: (AnalysisProgressState) -> Unit = {}
 ): RallySummary = withContext(Dispatchers.Default) {
     val retriever = MediaMetadataRetriever()
-    val tracked = mutableListOf<TrackedPoseFrame>()
+    val rawPoses = mutableListOf<Pair<Long, List<NormalizedLandmark>>>()
     var durationMs = 1000L
     var aspectRatio = 0f
     val startTimeMs = SystemClock.elapsedRealtime()
@@ -625,10 +742,9 @@ suspend fun analyzeVideoFileForPose(
         val stepMs = max(250L, durationMs / MAX_ANALYZED_VIDEO_FRAMES)
         val totalSteps = max(1, ceil(durationMs.toDouble() / stepMs.toDouble()).toInt().coerceAtMost(MAX_ANALYZED_VIDEO_FRAMES))
 
-        var baselineAnkleY: Float? = null
         var posMs = 0L
         var stepIndex = 0
-        while (posMs <= durationMs && tracked.size < MAX_ANALYZED_VIDEO_FRAMES) {
+        while (posMs <= durationMs && rawPoses.size < MAX_ANALYZED_VIDEO_FRAMES) {
             val frameBitmap = decodeFastVideoFrame(retriever, posMs)
             if (frameBitmap != null) {
                 try {
@@ -639,24 +755,7 @@ suspend fun analyzeVideoFileForPose(
                     val res = landmarker.detectForVideo(mpImage, posMs)
                     val pose = res.landmarks().firstOrNull()
                     if (pose != null && pose.size >= 29) {
-                        val maxAnkle = maxOf(pose[27].y(), pose[28].y())
-                        baselineAnkleY = if (baselineAnkleY == null) maxAnkle else maxOf(baselineAnkleY!!, maxAnkle)
-
-                        val phase = detectShotPhase(pose, baselineAnkleY, isLeftHanded)
-                        val angles = evaluatePoseLandmarks(pose, isLeftHanded)
-                        val (score, alert) = angles.toScore(pose, sport, isLeftHanded)
-                        tracked.add(
-                            TrackedPoseFrame(
-                                timestampMs = posMs,
-                                landmarks = pose,
-                                kneeAngle = angles.first,
-                                elbowAngle = angles.second,
-                                torsoAngle = angles.third,
-                                formScore = score,
-                                alert = alert,
-                                phase = phase
-                            )
-                        )
+                        rawPoses.add(posMs to pose)
                     }
                 } finally {
                     frameBitmap.recycle()
@@ -683,6 +782,28 @@ suspend fun analyzeVideoFileForPose(
         }
     }
 
+    val tracked = rawPoses.mapIndexed { idx, (posMs, pose) ->
+        val windowStart = max(0, idx - 4)
+        val windowEnd = minOf(rawPoses.lastIndex, idx + 4)
+        val localFloorAnkleY = (windowStart..windowEnd).maxOfOrNull { wIdx ->
+            val p = rawPoses[wIdx].second
+            maxOf(p[27].y(), p[28].y())
+        }
+        val phase = detectShotPhase(pose, localFloorAnkleY, isLeftHanded)
+        val angles = evaluatePoseLandmarks(pose, isLeftHanded)
+        val (score, alert) = angles.toScore(pose, sport, isLeftHanded)
+        TrackedPoseFrame(
+            timestampMs = posMs,
+            landmarks = pose,
+            kneeAngle = angles.first,
+            elbowAngle = angles.second,
+            torsoAngle = angles.third,
+            formScore = score,
+            alert = alert,
+            phase = phase
+        )
+    }
+
     withContext(Dispatchers.Main) {
         onProgress(AnalysisProgressState(progress = 1f, estimatedSecondsLeft = 0))
     }
@@ -691,7 +812,7 @@ suspend fun analyzeVideoFileForPose(
     buildRallySummary(
         frames = tracked,
         fallbackMetrics = GroundstrokeMetrics(
-            kneeBendAngle = 122,
+            kneeBendAngle = 128,
             elbowAngle = 142,
             torsoTiltAngle = 160,
             formScore = 78
@@ -2631,6 +2752,17 @@ fun RallyAnalysisReplayScreen(
         BodyFocusPart.LEGS -> summary.legsNeedsWork
     }
 
+    val liveCoachingDetail = remember(summary, selectedFocusPart, activePoseFrame, partNeedsWork) {
+        buildCoachingTipForFrame(
+            sport = summary.sport,
+            stroke = summary.stroke,
+            shot = summary.shot,
+            part = selectedFocusPart,
+            frame = activePoseFrame,
+            needsWork = partNeedsWork
+        )
+    }
+
     fun selectFocusAndSeek(part: BodyFocusPart, seekFraction: Float? = null) {
         selectedFocusPart = part
         if (seekFraction != null && videoDuration > 1L) {
@@ -2944,7 +3076,7 @@ fun RallyAnalysisReplayScreen(
                         Spacer(modifier = Modifier.height(6.dp))
 
                         val accent = focusAccentColor(selectedFocusPart)
-                        val dotColor = if (activeCheckpoint.needsImprovement) AlertOrange else accent
+                        val dotColor = if (partNeedsWork) AlertOrange else accent
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp),
@@ -2961,7 +3093,7 @@ fun RallyAnalysisReplayScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = activeCheckpoint.detail,
+                                    text = liveCoachingDetail,
                                     color = Color.White,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
