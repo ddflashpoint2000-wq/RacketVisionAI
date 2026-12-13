@@ -95,6 +95,9 @@ private const val MIN_LANDMARK_CONFIDENCE = 0.25f
 
 private val NeonGreen = Color(0xFF00E676)
 private val NeonCyan = Color(0xFF00E5FF)
+private val SwingAmber = Color(0xFFFFAB00)
+private val LegsCoral = Color(0xFFFF4081)
+private val MutedSkeletonTeal = Color(0xFF4DB6AC)
 private val AmberGold = Color(0xFFFFC107)
 private val AlertOrange = Color(0xFFFF9500)
 private val DarkCardBg = Color(0xE60B1412)
@@ -138,9 +141,17 @@ enum class BackhandStyle(val shortCode: String, val label: String) {
 }
 
 enum class BodyFocusPart(val label: String, val compactLabel: String, val tabTitle: String) {
-    ARMS("Swing Path", "Swing", "Swing Path"),
-    BODY("Body Action", "Body", "Body Action"),
-    LEGS("Leg Loading", "Legs", "Leg Loading")
+    ARMS("Swing", "Swing", "Swing"),
+    BODY("Body", "Body", "Body"),
+    LEGS("Legs", "Legs", "Legs")
+}
+
+enum class ShotPhase(val label: String) {
+    READY("Ready"),
+    TURN("Turn"),
+    SIDE_ON("Side On"),
+    OPEN_STANCE("Open Stance"),
+    MID_AIR("Mid-Air")
 }
 
 data class AnalysisProgressState(
@@ -248,12 +259,14 @@ data class TrackedPoseFrame(
     val elbowAngle: Int,
     val torsoAngle: Int,
     val formScore: Int,
-    val alert: String?
+    val alert: String?,
+    val phase: ShotPhase = ShotPhase.READY
 )
 
 data class RallyCheckpoint(
     val part: BodyFocusPart,
     val tabLabel: String,
+    val phaseLabel: String,
     val detail: String,
     val needsImprovement: Boolean,
     val seekFraction: Float
@@ -303,6 +316,42 @@ fun evaluatePoseLandmarks(
     val torsoAngle = calculateJointAngle(pose[shoulderIdx], pose[hipIdx], pose[ankleIdx]).toInt()
 
     return Triple(kneeAngle, elbowAngle, torsoAngle)
+}
+
+private fun detectShotPhase(
+    pose: List<NormalizedLandmark>,
+    baselineAnkleY: Float?,
+    isLeftHanded: Boolean
+): ShotPhase {
+    if (pose.size < 29) return ShotPhase.READY
+
+    val leftAnkle = pose[27]
+    val rightAnkle = pose[28]
+    val ankleY = maxOf(leftAnkle.y(), rightAnkle.y())
+    val stanceWidth = abs(leftAnkle.x() - rightAnkle.x())
+    val shoulderWidth = abs(pose[11].x() - pose[12].x())
+
+    if (baselineAnkleY != null && (baselineAnkleY - ankleY) > 0.045f) {
+        return ShotPhase.MID_AIR
+    }
+
+    val shoulderIdx = if (isLeftHanded) 11 else 12
+    val wristIdx = if (isLeftHanded) 15 else 16
+    val wristHeightDiff = abs(pose[wristIdx].y() - pose[shoulderIdx].y())
+
+    if (stanceWidth > 0.16f && shoulderWidth > 0.11f) {
+        return ShotPhase.OPEN_STANCE
+    }
+
+    if (shoulderWidth < 0.075f) {
+        return ShotPhase.SIDE_ON
+    }
+
+    if (shoulderWidth in 0.075f..0.13f && wristHeightDiff > 0.06f) {
+        return ShotPhase.TURN
+    }
+
+    return ShotPhase.READY
 }
 
 private fun Triple<Int, Int, Int>.toScore(
@@ -361,6 +410,13 @@ fun buildRallySummary(
     val avgElbow = if (frames.isEmpty()) fallbackMetrics.elbowAngle else frames.map { it.elbowAngle }.average().roundToInt()
     val avgTorso = if (frames.isEmpty()) fallbackMetrics.torsoTiltAngle else frames.map { it.torsoAngle }.average().roundToInt()
 
+    val validFrames = frames.filter { it.landmarks.size >= 29 }
+    val dominantPhase = if (validFrames.isEmpty()) {
+        ShotPhase.READY
+    } else {
+        validFrames.groupingBy { it.phase }.eachCount().maxByOrNull { it.value }?.key ?: ShotPhase.READY
+    }
+
     val alerts = frames.mapNotNull { it.alert }
     val topAlert = alerts.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: fallbackMetrics.habitAlert
 
@@ -368,45 +424,135 @@ fun buildRallySummary(
     val bodyNeedsWork = avgTorso !in 142..176
     val legsNeedsWork = avgKnee > 138 || topAlert?.contains("knee", ignoreCase = true) == true || topAlert?.contains("leg", ignoreCase = true) == true
 
-    val swingTip = when {
-        topAlert != null && topAlert.contains("swing", ignoreCase = true) -> topAlert
-        swingNeedsWork -> "Keep the swing path smooth and out in front—avoid an overly big wind-up."
-        else -> "Swing path looks clean and smooth through contact."
+    val sportName = sport.label
+    val strokeName = stroke.label.lowercase()
+
+    val swingTip = when (dominantPhase) {
+        ShotPhase.READY -> when (sport) {
+            RacketSport.PADEL -> "Padel ready: keep your racket up in front of your chest with a relaxed elbow so you react fast off the glass."
+            RacketSport.PICKLEBALL -> "Pickleball ready: hold your paddle up at chest height with a quiet wrist before the volley."
+            RacketSport.TENNIS -> "Tennis ready: keep your racket centered in front of your body with soft elbows ready to turn."
+        }
+        ShotPhase.TURN -> when (sport) {
+            RacketSport.PADEL -> "Padel turn: turn your shoulders early without a long tennis wind-up behind your back."
+            RacketSport.PICKLEBALL -> "Pickleball turn: keep the backswing small—turn from the shoulders and keep the paddle out in front."
+            RacketSport.TENNIS -> if (swingNeedsWork) {
+                "Tennis $strokeName turn: smooth out your elbow angle on the backswing so you can brush cleanly through contact."
+            } else {
+                "Tennis $strokeName turn: nice early shoulder turn—keep the racket path flowing smoothly into the strike zone."
+            }
+        }
+        ShotPhase.SIDE_ON -> when (sport) {
+            RacketSport.PADEL -> "Side-on padel $strokeName: stay compact through the hitting zone and avoid over-swinging wide."
+            RacketSport.PICKLEBALL -> "Side-on pickleball $strokeName: shorten the swing arc so you control pace rather than swinging late."
+            RacketSport.TENNIS -> if (swingNeedsWork) {
+                "Side-on tennis $strokeName: bring contact slightly further in front so your hitting arm isn't jammed."
+            } else {
+                "Side-on tennis $strokeName: clean alignment—let the racket accelerate smoothly up through the ball."
+            }
+        }
+        ShotPhase.OPEN_STANCE -> when (sport) {
+            RacketSport.PADEL -> "Open-stance padel $strokeName: keep your hitting arm compact and forward as you recover."
+            RacketSport.PICKLEBALL -> "Open-stance pickleball $strokeName: keep hands steady out in front instead of sweeping wide."
+            RacketSport.TENNIS -> if (swingNeedsWork) {
+                "Open-stance tennis $strokeName: keep your swing arc smooth and low-to-high rather than arming the ball late."
+            } else {
+                "Open-stance tennis $strokeName: strong racket acceleration through the ball from an open base."
+            }
+        }
+        ShotPhase.MID_AIR -> when (sport) {
+            RacketSport.PADEL -> "Mid-air padel shot: keep your paddle hand firm and compact while airborne so you don't lose control."
+            RacketSport.PICKLEBALL -> "Mid-air pickleball shot: keep your swing short and controlled while off the ground."
+            RacketSport.TENNIS -> "Mid-air tennis shot: stay smooth through contact without over-swinging while jumping or reaching."
+        }
     }
 
-    val bodyTip = if (bodyNeedsWork) {
-        "Steady your body rotation so you don't open up or lean off-balance too early."
-    } else {
-        "Body action and balance look steady through the shot."
+    val bodyTip = when (dominantPhase) {
+        ShotPhase.READY -> "Ready posture: stay tall through your core with eyes level so you can read the ball early."
+        ShotPhase.TURN -> if (bodyNeedsWork) {
+            "Turn balance: keep your upper body steady as you rotate—avoid leaning or collapsing forward early."
+        } else {
+            "Turn balance: your shoulder and torso turn looks composed as you set up the $strokeName."
+        }
+        ShotPhase.SIDE_ON -> if (bodyNeedsWork) {
+            "Side-on posture: hold your core steady rather than tipping sideways as you step into the $strokeName."
+        } else {
+            "Side-on posture: good side-on rotation—stay balanced through the hitting zone before recovering."
+        }
+        ShotPhase.OPEN_STANCE -> if (bodyNeedsWork) {
+            "Open-stance rotation: don't spin your chest open too fast—let your torso rotate under control."
+        } else {
+            "Open-stance rotation: nice hip-to-shoulder coil and control in an open stance."
+        }
+        ShotPhase.MID_AIR -> if (bodyNeedsWork) {
+            "Mid-air body control: brace your core in the air so your torso doesn't twist off-line before landing."
+        } else {
+            "Mid-air body control: steady torso alignment while airborne."
+        }
     }
 
-    val legsTip = when {
-        topAlert != null && (topAlert.contains("knee", ignoreCase = true) || topAlert.contains("leg", ignoreCase = true)) -> topAlert
-        legsNeedsWork -> "Sit into your legs a bit lower to load power and stay balanced."
-        else -> "Leg loading and stance look active and balanced."
+    val legsTip = when (dominantPhase) {
+        ShotPhase.READY -> when (sport) {
+            RacketSport.PADEL -> "Padel ready stance: stay low on the balls of your feet so you can react fast to wall bounces."
+            RacketSport.PICKLEBALL -> "Pickleball ready stance: stay low at the kitchen line with soft knees ready to block or dink."
+            RacketSport.TENNIS -> if (legsNeedsWork) {
+                "Tennis ready stance: soften your knees slightly so you can push off quickly on the first step."
+            } else {
+                "Tennis ready stance: alert, athletic knee bend ready for the next rally ball."
+            }
+        }
+        ShotPhase.TURN -> if (legsNeedsWork) {
+            "Turn leg load: bend your knees a bit more as you turn so your legs load power for the $strokeName."
+        } else {
+            "Turn leg load: good knee bend while turning into the $strokeName."
+        }
+        ShotPhase.SIDE_ON -> if (legsNeedsWork) {
+            "Side-on footwork: sink slightly lower into your back/outside leg as you move side-on to set your base."
+        } else {
+            "Side-on footwork: solid side-on leg position supporting your balance."
+        }
+        ShotPhase.OPEN_STANCE -> if (legsNeedsWork) {
+            "Open-stance leg drive: load your outside leg a touch deeper to drive upward through the open stance."
+        } else {
+            "Open-stance leg drive: good loading on your open-stance base through contact."
+        }
+        ShotPhase.MID_AIR -> if (legsNeedsWork) {
+            "Mid-air landing: land softly with bent knees to absorb the drop and stay balanced for the next shot."
+        } else {
+            "Mid-air landing: soft, controlled leg absorption coming down from the shot."
+        }
+    }
+
+    fun seekForPhase(target: ShotPhase, defaultFrac: Float): Float {
+        if (validFrames.isEmpty()) return defaultFrac
+        val idx = validFrames.indexOfFirst { it.phase == target }
+        return if (idx >= 0) (idx.toFloat() / validFrames.size).coerceIn(0.05f, 0.92f) else defaultFrac
     }
 
     val checkpoints = listOf(
         RallyCheckpoint(
             part = BodyFocusPart.ARMS,
-            tabLabel = "1. Swing Path",
+            tabLabel = "1. Swing",
+            phaseLabel = dominantPhase.label,
             detail = swingTip,
             needsImprovement = swingNeedsWork,
-            seekFraction = 0.25f
+            seekFraction = seekForPhase(dominantPhase, 0.25f)
         ),
         RallyCheckpoint(
             part = BodyFocusPart.BODY,
-            tabLabel = "2. Body Action",
+            tabLabel = "2. Body",
+            phaseLabel = dominantPhase.label,
             detail = bodyTip,
             needsImprovement = bodyNeedsWork,
-            seekFraction = 0.55f
+            seekFraction = seekForPhase(ShotPhase.TURN, 0.55f)
         ),
         RallyCheckpoint(
             part = BodyFocusPart.LEGS,
-            tabLabel = "3. Leg Loading",
+            tabLabel = "3. Legs",
+            phaseLabel = dominantPhase.label,
             detail = legsTip,
             needsImprovement = legsNeedsWork,
-            seekFraction = 0.80f
+            seekFraction = seekForPhase(ShotPhase.OPEN_STANCE, 0.80f)
         )
     )
 
@@ -479,6 +625,7 @@ suspend fun analyzeVideoFileForPose(
         val stepMs = max(250L, durationMs / MAX_ANALYZED_VIDEO_FRAMES)
         val totalSteps = max(1, ceil(durationMs.toDouble() / stepMs.toDouble()).toInt().coerceAtMost(MAX_ANALYZED_VIDEO_FRAMES))
 
+        var baselineAnkleY: Float? = null
         var posMs = 0L
         var stepIndex = 0
         while (posMs <= durationMs && tracked.size < MAX_ANALYZED_VIDEO_FRAMES) {
@@ -492,6 +639,10 @@ suspend fun analyzeVideoFileForPose(
                     val res = landmarker.detectForVideo(mpImage, posMs)
                     val pose = res.landmarks().firstOrNull()
                     if (pose != null && pose.size >= 29) {
+                        val maxAnkle = maxOf(pose[27].y(), pose[28].y())
+                        baselineAnkleY = if (baselineAnkleY == null) maxAnkle else maxOf(baselineAnkleY!!, maxAnkle)
+
+                        val phase = detectShotPhase(pose, baselineAnkleY, isLeftHanded)
                         val angles = evaluatePoseLandmarks(pose, isLeftHanded)
                         val (score, alert) = angles.toScore(pose, sport, isLeftHanded)
                         tracked.add(
@@ -502,7 +653,8 @@ suspend fun analyzeVideoFileForPose(
                                 elbowAngle = angles.second,
                                 torsoAngle = angles.third,
                                 formScore = score,
-                                alert = alert
+                                alert = alert,
+                                phase = phase
                             )
                         )
                     }
@@ -1707,7 +1859,7 @@ private fun AnalyzingProgressScreen(
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Checking swing path, body action & leg loading",
+                text = "Checking swing, body & leg phases",
                 color = NeonCyan,
                 fontSize = 14.sp,
                 textAlign = TextAlign.Center
@@ -1877,6 +2029,7 @@ fun GroundstrokeCameraScreen(
     LaunchedEffect(isRecording, metrics.landmarks, metrics.formScore, metrics.kneeBendAngle, metrics.elbowAngle, metrics.torsoTiltAngle) {
         if (isRecording && metrics.landmarks.isNotEmpty()) {
             val elapsedMs = ((RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(0)) * 1000L
+            val phase = detectShotPhase(metrics.landmarks, null, isLeftHanded)
             recordedFrames.add(
                 TrackedPoseFrame(
                     timestampMs = elapsedMs,
@@ -1885,7 +2038,8 @@ fun GroundstrokeCameraScreen(
                     elbowAngle = metrics.elbowAngle,
                     torsoAngle = metrics.torsoTiltAngle,
                     formScore = metrics.formScore,
-                    alert = metrics.habitAlert
+                    alert = metrics.habitAlert,
+                    phase = phase
                 )
             )
         }
@@ -2208,6 +2362,14 @@ private fun computeFittedVideoRect(
     }
 }
 
+private fun focusAccentColor(part: BodyFocusPart): Color {
+    return when (part) {
+        BodyFocusPart.ARMS -> SwingAmber
+        BodyFocusPart.BODY -> NeonCyan
+        BodyFocusPart.LEGS -> LegsCoral
+    }
+}
+
 @Composable
 fun GroundstrokeStickOverlay(
     landmarks: List<NormalizedLandmark>,
@@ -2218,9 +2380,11 @@ fun GroundstrokeStickOverlay(
 ) {
     if (landmarks.isEmpty()) return
 
-    val armConnections = listOf(11 to 13, 13 to 15, 12 to 14, 14 to 16)
+    val nearArmPairs = listOf(11 to 13, 13 to 15)
+    val farArmPairs = listOf(12 to 14, 14 to 16)
     val bodyConnections = listOf(11 to 12, 11 to 23, 12 to 24, 23 to 24)
-    val legConnections = listOf(23 to 25, 25 to 27, 24 to 26, 26 to 28)
+    val nearLegPairs = listOf(23 to 25, 25 to 27)
+    val farLegPairs = listOf(24 to 26, 26 to 28)
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val drawRect = if (videoAspectRatio > 0f) {
@@ -2241,18 +2405,36 @@ fun GroundstrokeStickOverlay(
             )
         }
 
-        val baseColor = if (hasAlert) AlertOrange else NeonGreen
-        val focusColor = if (highlightNeedsWork) AlertOrange else NeonCyan
+        val isSideOn = if (landmarks.size > 12 && isLandmarkConfident(landmarks[11]) && isLandmarkConfident(landmarks[12])) {
+            abs(landmarks[11].x() - landmarks[12].x()) < 0.075f
+        } else {
+            false
+        }
 
-        fun drawSegmentList(pairs: List<Pair<Int, Int>>, highlight: Boolean) {
-            val segColor = if (highlight) focusColor else baseColor
-            val width = if (highlight) 7.5f else 4.5f
+        val activeColor = focusPart?.let(::focusAccentColor) ?: if (hasAlert) AlertOrange else NeonGreen
+
+        fun drawSegmentList(
+            pairs: List<Pair<Int, Int>>,
+            isFocusedGroup: Boolean,
+            isFarSide: Boolean
+        ) {
+            val color = when {
+                isFocusedGroup && isFarSide && isSideOn -> activeColor.copy(alpha = 0.45f)
+                isFocusedGroup -> activeColor
+                isFarSide && isSideOn -> MutedSkeletonTeal.copy(alpha = 0.22f)
+                else -> MutedSkeletonTeal.copy(alpha = 0.36f)
+            }
+            val width = when {
+                isFocusedGroup && isFarSide && isSideOn -> 5.0f
+                isFocusedGroup -> 8.0f
+                else -> 3.5f
+            }
             pairs.forEach { (startIdx, endIdx) ->
                 val start = mapPoint(startIdx)
                 val end = mapPoint(endIdx)
                 if (start != null && end != null) {
                     drawLine(
-                        color = segColor,
+                        color = color,
                         start = start,
                         end = end,
                         strokeWidth = width,
@@ -2262,16 +2444,24 @@ fun GroundstrokeStickOverlay(
             }
         }
 
-        drawSegmentList(armConnections, focusPart == BodyFocusPart.ARMS)
-        drawSegmentList(bodyConnections, focusPart == BodyFocusPart.BODY)
-        drawSegmentList(legConnections, focusPart == BodyFocusPart.LEGS)
+        drawSegmentList(nearArmPairs, isFocusedGroup = focusPart == BodyFocusPart.ARMS, isFarSide = false)
+        drawSegmentList(farArmPairs, isFocusedGroup = focusPart == BodyFocusPart.ARMS, isFarSide = true)
+        drawSegmentList(bodyConnections, isFocusedGroup = focusPart == BodyFocusPart.BODY, isFarSide = false)
+        drawSegmentList(nearLegPairs, isFocusedGroup = focusPart == BodyFocusPart.LEGS, isFarSide = false)
+        drawSegmentList(farLegPairs, isFocusedGroup = focusPart == BodyFocusPart.LEGS, isFarSide = true)
 
         listOf(11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28).forEach { idx ->
             val pt = mapPoint(idx)
             if (pt != null) {
+                val isHighlightedJoint = when (focusPart) {
+                    BodyFocusPart.ARMS -> idx in 11..16
+                    BodyFocusPart.BODY -> idx in listOf(11, 12, 23, 24)
+                    BodyFocusPart.LEGS -> idx in 23..28
+                    null -> false
+                }
                 drawCircle(
-                    color = Color.White,
-                    radius = 5f,
+                    color = if (isHighlightedJoint) activeColor else Color.White.copy(alpha = 0.75f),
+                    radius = if (isHighlightedJoint) 6.5f else 4.2f,
                     center = pt
                 )
             }
@@ -2323,7 +2513,8 @@ private fun interpolatePoseFrame(
         elbowAngle = (prev.elbowAngle + (next.elbowAngle - prev.elbowAngle) * t).roundToInt(),
         torsoAngle = (prev.torsoAngle + (next.torsoAngle - prev.torsoAngle) * t).roundToInt(),
         formScore = (prev.formScore + (next.formScore - prev.formScore) * t).roundToInt(),
-        alert = if (t < 0.5f) prev.alert else next.alert
+        alert = if (t < 0.5f) prev.alert else next.alert,
+        phase = if (t < 0.5f) prev.phase else next.phase
     )
 }
 
@@ -2431,6 +2622,8 @@ fun RallyAnalysisReplayScreen(
     val activeCheckpoint = summary.checkpoints.getOrElse(selectedCheckpointIndex) {
         summary.checkpoints.first()
     }
+
+    val livePhaseLabel = activePoseFrame?.phase?.label ?: activeCheckpoint.phaseLabel
 
     val partNeedsWork = when (selectedFocusPart) {
         BodyFocusPart.ARMS -> summary.swingNeedsWork
@@ -2561,13 +2754,7 @@ fun RallyAnalysisReplayScreen(
                     ) {
                         BodyFocusPart.entries.forEach { part ->
                             val selected = selectedFocusPart == part
-                            val needsWork = when (part) {
-                                BodyFocusPart.ARMS -> summary.swingNeedsWork
-                                BodyFocusPart.BODY -> summary.bodyNeedsWork
-                                BodyFocusPart.LEGS -> summary.legsNeedsWork
-                            }
-                            val activeColor = if (needsWork) AlertOrange else NeonCyan
-                            val badgeColor = if (needsWork) AlertOrange else NeonGreen
+                            val accent = focusAccentColor(part)
 
                             Button(
                                 onClick = { selectFocusAndSeek(part) },
@@ -2577,12 +2764,12 @@ fun RallyAnalysisReplayScreen(
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (selected) activeColor else DarkCardBg,
+                                    containerColor = if (selected) accent else DarkCardBg,
                                     contentColor = if (selected) Color.Black else Color.White
                                 ),
                                 border = BorderStroke(
-                                    width = 1.dp,
-                                    color = if (selected) activeColor else badgeColor.copy(alpha = 0.45f)
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) accent else accent.copy(alpha = 0.55f)
                                 )
                             ) {
                                 Row(
@@ -2593,7 +2780,7 @@ fun RallyAnalysisReplayScreen(
                                         modifier = Modifier
                                             .size(6.dp)
                                             .background(
-                                                if (selected) Color.Black else badgeColor,
+                                                if (selected) Color.Black else accent,
                                                 CircleShape
                                             )
                                     )
@@ -2621,16 +2808,11 @@ fun RallyAnalysisReplayScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         BodyFocusPart.entries.forEach { part ->
                             val selected = selectedFocusPart == part
-                            val needsWork = when (part) {
-                                BodyFocusPart.ARMS -> summary.swingNeedsWork
-                                BodyFocusPart.BODY -> summary.bodyNeedsWork
-                                BodyFocusPart.LEGS -> summary.legsNeedsWork
-                            }
-                            val pillColor = if (needsWork) AlertOrange else NeonCyan
+                            val accent = focusAccentColor(part)
                             Surface(
                                 shape = CircleShape,
-                                color = if (selected) pillColor else DarkPillBg,
-                                border = BorderStroke(1.dp, pillColor.copy(alpha = 0.65f)),
+                                color = if (selected) accent else DarkPillBg,
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
                                 modifier = Modifier.clickable { selectFocusAndSeek(part) }
                             ) {
                                 Text(
@@ -2704,12 +2886,24 @@ fun RallyAnalysisReplayScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
-                        Text(
-                            text = "Coaching Check • ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
-                            color = Color.LightGray,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Coaching Check • ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
+                                color = Color.LightGray,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Phase: $livePhaseLabel",
+                                color = focusAccentColor(selectedFocusPart),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
 
                         Spacer(modifier = Modifier.height(6.dp))
 
@@ -2719,7 +2913,7 @@ fun RallyAnalysisReplayScreen(
                         ) {
                             summary.checkpoints.forEach { cp ->
                                 val selected = cp.part == selectedFocusPart
-                                val tabColor = if (cp.needsImprovement) AlertOrange else NeonCyan
+                                val accent = focusAccentColor(cp.part)
                                 Surface(
                                     modifier = Modifier
                                         .weight(1f)
@@ -2727,10 +2921,10 @@ fun RallyAnalysisReplayScreen(
                                             selectFocusAndSeek(cp.part, cp.seekFraction)
                                         },
                                     shape = RoundedCornerShape(12.dp),
-                                    color = if (selected) tabColor else DarkCardBg,
+                                    color = if (selected) accent else DarkCardBg,
                                     border = BorderStroke(
                                         1.dp,
-                                        if (selected) tabColor else if (cp.needsImprovement) AlertOrange.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.2f)
+                                        if (selected) accent else accent.copy(alpha = 0.45f)
                                     )
                                 ) {
                                     Text(
@@ -2749,7 +2943,8 @@ fun RallyAnalysisReplayScreen(
 
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        val dotColor = if (activeCheckpoint.needsImprovement) AlertOrange else NeonGreen
+                        val accent = focusAccentColor(selectedFocusPart)
+                        val dotColor = if (activeCheckpoint.needsImprovement) AlertOrange else accent
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp),
@@ -2855,7 +3050,7 @@ fun RallyAnalysisReplayScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Slider(
@@ -2872,7 +3067,7 @@ fun RallyAnalysisReplayScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
 
                     Surface(
                         shape = CircleShape,
