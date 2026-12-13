@@ -262,15 +262,12 @@ data class RallyCheckpoint(
 data class RallySummary(
     val durationSeconds: Int,
     val avgFormScore: Int,
-    val cleanReps: Int,
-    val totalReps: Int,
     val swingNeedsWork: Boolean,
     val bodyNeedsWork: Boolean,
     val legsNeedsWork: Boolean,
     val swingTip: String,
     val bodyTip: String,
     val legsTip: String,
-    val feedbackDetail: String,
     val checkpoints: List<RallyCheckpoint>,
     val trackedFrames: List<TrackedPoseFrame> = emptyList(),
     val videoAspectRatio: Float = 0f
@@ -347,6 +344,10 @@ private fun Triple<Int, Int, Int>.toScore(
     }
 }
 
+/**
+ * Evaluates 12 distinct movement checks across Swing Path, Body Action, and Leg Loading
+ * so feedback adapts to what is actually happening in each clip instead of repeating static text.
+ */
 fun buildRallySummary(
     frames: List<TrackedPoseFrame>,
     fallbackMetrics: GroundstrokeMetrics,
@@ -355,67 +356,155 @@ fun buildRallySummary(
     stroke: StrokeType,
     shot: String,
     aiMode: AiMode,
+    isLeftHanded: Boolean = false,
     videoAspectRatio: Float = 0f
 ): RallySummary {
     val safeDuration = durationSeconds.coerceAtLeast(1)
     val avgScore = if (frames.isEmpty()) fallbackMetrics.formScore else frames.map { it.formScore }.average().roundToInt()
-    val avgKnee = if (frames.isEmpty()) fallbackMetrics.kneeBendAngle else frames.map { it.kneeAngle }.average().roundToInt()
-    val avgElbow = if (frames.isEmpty()) fallbackMetrics.elbowAngle else frames.map { it.elbowAngle }.average().roundToInt()
-    val avgTorso = if (frames.isEmpty()) fallbackMetrics.torsoTiltAngle else frames.map { it.torsoAngle }.average().roundToInt()
 
-    val alerts = frames.mapNotNull { it.alert }
-    val topAlertEntry = alerts.groupingBy { it }.eachCount().maxByOrNull { it.value }
-    val topAlert = topAlertEntry?.key ?: fallbackMetrics.habitAlert
+    val shoulderIdx = if (isLeftHanded) 11 else 12
+    val oppShoulderIdx = if (isLeftHanded) 12 else 11
+    val elbowIdx = if (isLeftHanded) 13 else 14
+    val wristIdx = if (isLeftHanded) 15 else 16
+    val hipIdx = if (isLeftHanded) 23 else 24
+    val oppHipIdx = if (isLeftHanded) 24 else 23
+    val kneeIdx = if (isLeftHanded) 25 else 26
+    val ankleIdx = if (isLeftHanded) 27 else 28
+    val oppAnkleIdx = if (isLeftHanded) 28 else 27
 
-    val reps = if (frames.isNotEmpty()) {
-        max(1, frames.size / 6)
-    } else {
-        fallbackMetrics.totalReps
+    val validFrames = frames.filter { it.landmarks.size >= 29 }
+
+    // --- 4 SWING PATH CHECKS ---
+    // 1. Backswing wind-up size (wrist travelling too far behind hip)
+    val backswingTooBig = validFrames.count { f ->
+        val diff = if (isLeftHanded) f.landmarks[wristIdx].x() - f.landmarks[hipIdx].x()
+        else f.landmarks[hipIdx].x() - f.landmarks[wristIdx].x()
+        diff > 0.14f
+    } > max(1, validFrames.size / 6)
+
+    // 2. Hitting-arm extension through contact
+    val avgElbow = if (validFrames.isEmpty()) fallbackMetrics.elbowAngle
+    else validFrames.map { it.elbowAngle }.average().roundToInt()
+    val armCramped = avgElbow < 112
+
+    // 3. Contact point out in front vs late/jammed
+    val contactTooLate = validFrames.count { f ->
+        val wristY = f.landmarks[wristIdx].y()
+        val shoulderY = f.landmarks[shoulderIdx].y()
+        wristY > shoulderY + 0.14f
+    } > max(1, validFrames.size / 4)
+
+    // 4. High/clean follow-through finish
+    val lowFinish = validFrames.count { f ->
+        f.landmarks[wristIdx].y() > f.landmarks[hipIdx].y() + 0.08f
+    } > max(1, validFrames.size / 3)
+
+    // --- 4 BODY ACTION CHECKS ---
+    // 5. Shoulder turn / unit rotation
+    val shoulderSpanSamples = validFrames.map { f ->
+        abs(f.landmarks[shoulderIdx].x() - f.landmarks[oppShoulderIdx].x())
     }
-    val cleanReps = if (frames.isNotEmpty()) {
-        frames.count { it.alert == null && it.formScore >= 75 }
-            .let { cleanFrames ->
-                val ratio = cleanFrames.toFloat() / frames.size.toFloat()
-                (reps * ratio).roundToInt().coerceIn(0, reps)
-            }
-    } else {
-        fallbackMetrics.cleanReps
+    val shoulderRange = if (shoulderSpanSamples.isEmpty()) 0.1f
+    else (shoulderSpanSamples.max() - shoulderSpanSamples.min())
+    val flatShoulders = shoulderRange < 0.045f
+
+    // 6. Opening up chest/hips too early
+    val earlyOpen = validFrames.count { f ->
+        val sSpan = abs(f.landmarks[shoulderIdx].x() - f.landmarks[oppShoulderIdx].x())
+        val hSpan = abs(f.landmarks[hipIdx].x() - f.landmarks[oppHipIdx].x())
+        sSpan > 0.16f && hSpan > 0.14f
+    } > max(1, validFrames.size / 4)
+
+    // 7. Torso/posture stability
+    val avgTorso = if (validFrames.isEmpty()) fallbackMetrics.torsoTiltAngle
+    else validFrames.map { it.torsoAngle }.average().roundToInt()
+    val torsoLeaning = avgTorso !in 142..176
+
+    // 8. Hip-to-shoulder separation / balance
+    val hipDrift = if (validFrames.isEmpty()) 0.05f
+    else validFrames.map { f ->
+        abs(f.landmarks[hipIdx].x() - f.landmarks[shoulderIdx].x())
+    }.average().toFloat()
+    val hipOffLine = hipDrift > 0.12f
+
+    // --- 4 LEG LOADING CHECKS ---
+    // 9. Knee bend depth (loading vs standing tall)
+    val avgKnee = if (validFrames.isEmpty()) fallbackMetrics.kneeBendAngle
+    else validFrames.map { it.kneeAngle }.average().roundToInt()
+    val kneesTooStraight = avgKnee > 142
+
+    // 10. Active knee dip / coil during rally
+    val kneeRange = if (validFrames.isEmpty()) 12
+    else (validFrames.maxOf { it.kneeAngle } - validFrames.minOf { it.kneeAngle })
+    val staticLegs = kneeRange < 10
+
+    // 11. Forward / into-court weight shift
+    val forwardShift = if (validFrames.isEmpty()) 0.06f
+    else validFrames.map { f ->
+        abs(f.landmarks[hipIdx].y() - f.landmarks[ankleIdx].y())
+    }.average().toFloat()
+    val flatWeightTransfer = forwardShift < 0.18f
+
+    // 12. Base / stance width
+    val stanceWidth = if (validFrames.isEmpty()) 0.14f
+    else validFrames.map { f ->
+        abs(f.landmarks[ankleIdx].x() - f.landmarks[oppAnkleIdx].x())
+    }.average().toFloat()
+    val narrowBase = stanceWidth < 0.06f
+
+    val swingNeedsWork = backswingTooBig || armCramped || contactTooLate || lowFinish
+    val bodyNeedsWork = flatShoulders || earlyOpen || torsoLeaning || hipOffLine
+    val legsNeedsWork = kneesTooStraight || staticLegs || flatWeightTransfer || narrowBase
+
+    val swingTip = when {
+        backswingTooBig && (sport == RacketSport.PADEL || sport == RacketSport.PICKLEBALL) ->
+            "Cut the backswing short—keep your racket in front of your body instead of winding back far."
+        backswingTooBig ->
+            "Trim the backswing slightly so you can catch the ball cleanly out in front."
+        armCramped ->
+            "Let your hitting arm extend more smoothly through contact instead of staying tight to your chest."
+        contactTooLate ->
+            "Meet the ball earlier out in front of your body rather than letting it get behind you."
+        lowFinish ->
+            "Brush up and finish higher so the ball clears the net with safer margin."
+        else ->
+            "Swing path stays controlled and smooth through contact—keep that rhythm."
     }
 
-    val swingNeedsWork = avgElbow !in 115..165 || topAlert?.contains("swing", ignoreCase = true) == true
-    val bodyNeedsWork = avgTorso !in 140..178
-    val legsNeedsWork = avgKnee > 138 || topAlert?.contains("knee", ignoreCase = true) == true || topAlert?.contains("leg", ignoreCase = true) == true
-
-    val swingTip = if (swingNeedsWork) {
-        "Keep the swing path smooth and out in front—avoid an overly big wind-up."
-    } else {
-        "Swing path looks clean and extended through the hitting zone."
+    val bodyTip = when {
+        earlyOpen ->
+            "Hold your shoulder turn a beat longer before spinning your chest open toward the net."
+        flatShoulders ->
+            "Turn your shoulders more actively with each shot so your upper body helps drive the ball."
+        torsoLeaning ->
+            "Stay taller through your core instead of leaning forward or tipping sideways as you swing."
+        hipOffLine ->
+            "Keep your hips centered under your shoulders so you stay balanced on recovery."
+        else ->
+            "Body rotation and posture look steady—good balance between shots."
     }
 
-    val bodyTip = if (bodyNeedsWork) {
-        "Steady your body rotation so you don't open up or lean off-balance too early."
-    } else {
-        "Good body balance and shoulder-to-hip rotation through contact."
+    val legsTip = when {
+        kneesTooStraight ->
+            "Bend your knees a bit deeper on preparation to load power from the ground up."
+        staticLegs ->
+            "Add more bounce and knee bend between shots instead of staying locked in one height."
+        narrowBase ->
+            "Widen your stance slightly so you have a stronger base when changing direction."
+        flatWeightTransfer ->
+            "Push through your legs into the shot to get more easy pace without muscling the ball."
+        else ->
+            "Leg loading and base look active—good work staying low and ready."
     }
 
-    val legsTip = if (legsNeedsWork) {
-        "Sit into your legs a bit lower to load power and stay balanced."
-    } else {
-        "Solid leg loading and athletic stance between shots."
-    }
-
-    val priorityFocus = topAlert ?: when {
-        legsNeedsWork -> "Sit into your legs a bit lower"
-        swingNeedsWork -> "Keep swing path smooth out in front"
-        bodyNeedsWork -> "Stay balanced as your body turns"
-        else -> "Keep doing what you're doing—smooth rhythm"
-    }
-
-    val detail = if (frames.isEmpty()) {
-        "[${aiMode.shortLabel}] Stand full-body in view with good light so pose tracking can read your movement."
-    } else {
-        "[${aiMode.shortLabel}] Focus: $priorityFocus • Overall form $avgScore% ($cleanReps/$reps clean)."
-    }
+    val seekSwing = if (validFrames.isNotEmpty() && backswingTooBig) {
+        val hitIdx = validFrames.indexOfFirst { f ->
+            val diff = if (isLeftHanded) f.landmarks[wristIdx].x() - f.landmarks[hipIdx].x()
+            else f.landmarks[hipIdx].x() - f.landmarks[wristIdx].x()
+            diff > 0.14f
+        }
+        if (hitIdx >= 0) (hitIdx.toFloat() / validFrames.size).coerceIn(0.05f, 0.9f) else 0.25f
+    } else 0.25f
 
     val checkpoints = listOf(
         RallyCheckpoint(
@@ -423,7 +512,7 @@ fun buildRallySummary(
             tabLabel = "1. Swing Path",
             detail = swingTip,
             needsImprovement = swingNeedsWork,
-            seekFraction = 0.25f
+            seekFraction = seekSwing
         ),
         RallyCheckpoint(
             part = BodyFocusPart.BODY,
@@ -444,15 +533,12 @@ fun buildRallySummary(
     return RallySummary(
         durationSeconds = safeDuration,
         avgFormScore = avgScore,
-        cleanReps = cleanReps,
-        totalReps = reps,
         swingNeedsWork = swingNeedsWork,
         bodyNeedsWork = bodyNeedsWork,
         legsNeedsWork = legsNeedsWork,
         swingTip = swingTip,
         bodyTip = bodyTip,
         legsTip = legsTip,
-        feedbackDetail = detail,
         checkpoints = checkpoints,
         trackedFrames = frames,
         videoAspectRatio = videoAspectRatio
@@ -583,6 +669,7 @@ suspend fun analyzeVideoFileForPose(
         stroke = stroke,
         shot = shot,
         aiMode = aiMode,
+        isLeftHanded = isLeftHanded,
         videoAspectRatio = aspectRatio
     )
 }
@@ -1718,7 +1805,7 @@ private fun AnalyzingProgressScreen(
 ) {
     val pct = (progressState.progress * 100f).roundToInt().coerceIn(0, 100)
     val timeLeftLabel = if (pct >= 100 || progressState.estimatedSecondsLeft <= 0) {
-        "Almost done..."
+        "Almost done • 100%"
     } else {
         "~${progressState.estimatedSecondsLeft}s left • $pct%"
     }
@@ -1740,7 +1827,7 @@ private fun AnalyzingProgressScreen(
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Checking swing path, body rotation & leg loading",
+                text = "Checking swing path, body action & leg loading",
                 color = NeonCyan,
                 fontSize = 14.sp,
                 textAlign = TextAlign.Center
@@ -1754,16 +1841,20 @@ private fun AnalyzingProgressScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Estimated time remaining",
+                    text = "Time left",
                     color = Color.White.copy(alpha = 0.8f),
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false
                 )
                 Text(
                     text = timeLeftLabel,
                     color = NeonGreen,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.ExtraBold
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
@@ -1874,6 +1965,7 @@ fun GroundstrokeCameraScreen(
                         stroke = selectedStroke,
                         shot = selectedShot,
                         aiMode = aiMode,
+                        isLeftHanded = isLeftHanded,
                         videoAspectRatio = liveAspectRatio
                     )
                     onRecordingAnalyzed(uri, summary)
@@ -2486,10 +2578,6 @@ fun RallyAnalysisReplayScreen(
         }
     }
 
-    val shortShotLabel = remember(shotTitle) {
-        shotTitle.split(" ").take(2).joinToString(" ")
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -2533,21 +2621,20 @@ fun RallyAnalysisReplayScreen(
                         Surface(
                             shape = CircleShape,
                             color = DarkPillBg,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { onClose() }
+                            modifier = Modifier.clickable { onClose() }
                         ) {
                             Text(
-                                text = "$shortShotLabel ${summary.avgFormScore}%",
+                                text = "← Back",
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
-                                textAlign = TextAlign.Center,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                             )
                         }
+
+                        Spacer(modifier = Modifier.weight(1f))
 
                         Surface(
                             shape = CircleShape,
@@ -2737,24 +2824,12 @@ fun RallyAnalysisReplayScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Coaching Check • ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
-                                color = Color.LightGray,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "${summary.cleanReps}/${summary.totalReps} Clean • ${summary.durationSeconds}s",
-                                color = NeonGreen,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        Text(
+                            text = "Coaching Check • ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
+                            color = Color.LightGray,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
 
                         Spacer(modifier = Modifier.height(6.dp))
 
@@ -2800,28 +2875,22 @@ fun RallyAnalysisReplayScreen(
                             shape = RoundedCornerShape(12.dp),
                             color = Color(0xFF10231F)
                         ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .background(dotColor, CircleShape)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = activeCheckpoint.detail,
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        lineHeight = 16.sp
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(4.dp))
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .background(dotColor, CircleShape)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = summary.feedbackDetail,
-                                    color = Color.LightGray,
-                                    fontSize = 11.sp,
-                                    lineHeight = 15.sp
+                                    text = activeCheckpoint.detail,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    lineHeight = 16.sp
                                 )
                             }
                         }
@@ -2906,7 +2975,7 @@ fun RallyAnalysisReplayScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Surface(
