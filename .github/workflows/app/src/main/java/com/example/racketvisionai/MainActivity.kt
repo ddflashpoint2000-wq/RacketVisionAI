@@ -134,10 +134,10 @@ enum class BackhandStyle(val shortCode: String, val label: String) {
     TWO_HANDED("2H", "Backhand: 2H")
 }
 
-enum class BodyFocusPart(val label: String) {
-    ARMS("Arms"),
-    BODY("Body"),
-    LEGS("Legs")
+enum class BodyFocusPart(val label: String, val tabTitle: String) {
+    ARMS("Swing Path", "Swing Path"),
+    BODY("Body Action", "Body Action"),
+    LEGS("Leg Loading", "Leg Loading")
 }
 
 data class ShotBriefInfo(
@@ -190,34 +190,34 @@ fun briefForShot(sport: RacketSport, stroke: StrokeType, shot: String): ShotBrie
         RacketSport.TENNIS -> when (stroke) {
             StrokeType.VOLLEY -> ShotBriefInfo(
                 displayTitle = cleanTitle,
-                racketPath = "Short punch out in front of the hip with firm wrist and minimal backswing.",
-                ballPath = "Crisp, direct trajectory past the net with controlled depth and pace.",
-                aiCheckpoints = "Split-step timing, forward hip/shoulder weight transfer, and contact ahead of the body."
+                racketPath = "Short punch out in front of the body with a firm, steady wrist.",
+                ballPath = "Direct, crisp ball past the net with controlled depth.",
+                aiCheckpoints = "Split-step timing, smooth forward weight shift, and contact out in front."
             )
             StrokeType.FOREHAND -> ShotBriefInfo(
                 displayTitle = cleanTitle,
-                racketPath = "Low-to-high brush from below contact point into a relaxed finish across or up.",
-                ballPath = "Clear net clearance (~1m+) with heavy topspin or penetrating depth.",
-                aiCheckpoints = "Knee bend load (~115–125°), unit turn, and hitting arm extension in front."
+                racketPath = "Low-to-high brush up through contact into a relaxed finish.",
+                ballPath = "Safe net clearance with topspin or clean depth.",
+                aiCheckpoints = "Knee bend load, early shoulder turn, and swinging out in front."
             )
             StrokeType.BACKHAND -> ShotBriefInfo(
                 displayTitle = cleanTitle,
-                racketPath = "Smooth shoulder rotation with low-to-high lift or knife-through slice path.",
-                ballPath = "Consistent cross-court or down-the-line arc with reliable net margin.",
-                aiCheckpoints = "Front shoulder turn, balanced knee load, and clean follow-through extension."
+                racketPath = "Smooth shoulder turn with a clean low-to-high lift or slice path.",
+                ballPath = "Steady cross-court or down-the-line flight over the net.",
+                aiCheckpoints = "Front shoulder turn, balanced leg load, and smooth follow-through."
             )
         }
         RacketSport.PADEL -> ShotBriefInfo(
             displayTitle = cleanTitle,
-            racketPath = "Compact swing kept in front of the torso without long tennis wind-ups.",
-            ballPath = "Controlled flight deep into the court or off the glass with low bounce.",
-            aiCheckpoints = "Low athletic knee stance (~110–120°), short backswing, and stable wrist."
+            racketPath = "Short, compact swing in front of your body without a big wind-up.",
+            ballPath = "Controlled flight deep into the court or off the glass.",
+            aiCheckpoints = "Low athletic stance, compact backswing, and calm wrist."
         )
         RacketSport.PICKLEBALL -> ShotBriefInfo(
             displayTitle = cleanTitle,
-            racketPath = "Quiet, compact shoulder-led lift with locked wrist and minimal flick.",
-            ballPath = "Soft arc dipping just over the net into the kitchen or non-volley zone.",
-            aiCheckpoints = "Low centre of gravity at the kitchen line, compact swing arc, and calm hands."
+            racketPath = "Calm, compact shoulder-led lift with a steady wrist.",
+            ballPath = "Soft, controlled arc over the net into the kitchen.",
+            aiCheckpoints = "Low stance at the line, short swing path, and quiet hands."
         )
     }
 }
@@ -244,24 +244,24 @@ data class TrackedPoseFrame(
 )
 
 data class RallyCheckpoint(
+    val part: BodyFocusPart,
     val tabLabel: String,
     val detail: String,
+    val needsImprovement: Boolean,
     val seekFraction: Float
 )
 
 data class RallySummary(
     val durationSeconds: Int,
     val avgFormScore: Int,
-    val avgKneeAngle: Int,
-    val avgElbowAngle: Int,
-    val avgTorsoAngle: Int,
     val cleanReps: Int,
     val totalReps: Int,
-    val topAlert: String?,
-    val alertCount: Int,
-    val armsBreakdown: String,
-    val bodyBreakdown: String,
-    val legsBreakdown: String,
+    val swingNeedsWork: Boolean,
+    val bodyNeedsWork: Boolean,
+    val legsNeedsWork: Boolean,
+    val swingTip: String,
+    val bodyTip: String,
+    val legsTip: String,
     val feedbackDetail: String,
     val checkpoints: List<RallyCheckpoint>,
     val trackedFrames: List<TrackedPoseFrame> = emptyList(),
@@ -319,21 +319,21 @@ private fun Triple<Int, Int, Int>.toScore(
             val kneeScore = max(0, 100 - abs(kneeAngle - 120))
             val swingScore = if (elbowAngle in 115..165) 95 else 72
             val s = ((kneeScore + swingScore) / 2).coerceIn(45, 99)
-            val alert = if (kneeAngle > 148) "Stiff Knees — Load Legs!" else null
+            val alert = if (kneeAngle > 148) "Bend knees more to load legs" else null
             s to alert
         }
         RacketSport.PADEL -> {
             val isOverSwinging = wristBehindHip > 0.14f
             val kneeScore = max(0, 100 - abs(kneeAngle - 115))
             val s = (if (isOverSwinging) kneeScore - 25 else kneeScore).coerceIn(40, 99)
-            val alert = if (isOverSwinging) "TENNIS BACKSWING ALERT!" else null
+            val alert = if (isOverSwinging) "Keep backswing compact in front" else null
             s to alert
         }
         RacketSport.PICKLEBALL -> {
             val isBigSwing = wristBehindHip > 0.11f || elbowAngle > 155
             val kneeScore = max(0, 100 - abs(kneeAngle - 110))
             val s = (if (isBigSwing) kneeScore - 25 else kneeScore).coerceIn(40, 99)
-            val alert = if (isBigSwing) "BIG SWING / WRIST FLICK ALERT!" else null
+            val alert = if (isBigSwing) "Keep swing short with steady wrist" else null
             s to alert
         }
     }
@@ -358,7 +358,6 @@ fun buildRallySummary(
     val alerts = frames.mapNotNull { it.alert }
     val topAlertEntry = alerts.groupingBy { it }.eachCount().maxByOrNull { it.value }
     val topAlert = topAlertEntry?.key ?: fallbackMetrics.habitAlert
-    val alertCount = topAlertEntry?.value ?: if (topAlert != null) 1 else 0
 
     val reps = if (frames.isNotEmpty()) {
         max(1, frames.size / 8)
@@ -375,32 +374,61 @@ fun buildRallySummary(
         fallbackMetrics.cleanReps
     }
 
-    val armsText = "Arms (${avgElbow}°): ${if (avgElbow in 115..165) "Good hitting-arm extension through contact" else "Extend arm more smoothly out in front"}."
-    val bodyText = "Body (${avgTorso}°): ${if (avgTorso in 140..178) "Balanced trunk/hip alignment during rotation" else "Keep torso steady as you rotate"}."
-    val legsText = "Legs (${avgKnee}°): ${if (avgKnee <= 138) "Active knee bend loading power" else "Bend knees deeper to load legs"}."
+    val swingNeedsWork = avgElbow !in 115..165 || topAlert?.contains("swing", ignoreCase = true) == true
+    val bodyNeedsWork = avgTorso !in 140..178
+    val legsNeedsWork = avgKnee > 138 || topAlert?.contains("knee", ignoreCase = true) == true || topAlert?.contains("leg", ignoreCase = true) == true
+
+    val swingTip = if (swingNeedsWork) {
+        "Keep the swing path smooth and out in front—avoid an overly big wind-up."
+    } else {
+        "Swing path looks clean and extended through the hitting zone."
+    }
+
+    val bodyTip = if (bodyNeedsWork) {
+        "Steady your body rotation so you don't open up or lean off-balance too early."
+    } else {
+        "Good body balance and shoulder-to-hip rotation through contact."
+    }
+
+    val legsTip = if (legsNeedsWork) {
+        "Sit into your legs a bit lower to load power and stay balanced."
+    } else {
+        "Solid leg loading and athletic stance between shots."
+    }
+
+    val priorityFocus = topAlert ?: when {
+        legsNeedsWork -> "Sit into your legs a bit lower"
+        swingNeedsWork -> "Keep swing path smooth out in front"
+        bodyNeedsWork -> "Stay balanced as your body turns"
+        else -> "Keep doing what you're doing—smooth rhythm"
+    }
 
     val detail = if (frames.isEmpty()) {
-        "[${aiMode.shortLabel}] No clear full-body pose detected in ${safeDuration}s ($sport • $shot). Try filming full body in bright light."
-    } else if (topAlert != null) {
-        "[${aiMode.shortLabel}] Top focus: $topAlert ($alertCount frames). Avg form $avgScore% across ${frames.size} tracked frames."
+        "[${aiMode.shortLabel}] Stand full-body in view with good light so pose tracking can read your movement."
     } else {
-        "[${aiMode.shortLabel}] Avg form $avgScore% across ${frames.size} tracked frames in ${safeDuration}s ($sport • $shot)."
+        "[${aiMode.shortLabel}] Focus: $priorityFocus • Overall form $avgScore% ($cleanReps/$reps clean)."
     }
 
     val checkpoints = listOf(
         RallyCheckpoint(
-            tabLabel = "1. Arms (${avgElbow}°)",
-            detail = armsText,
+            part = BodyFocusPart.ARMS,
+            tabLabel = "1. Swing Path",
+            detail = swingTip,
+            needsImprovement = swingNeedsWork,
             seekFraction = 0.25f
         ),
         RallyCheckpoint(
-            tabLabel = "2. Body (${avgTorso}°)",
-            detail = bodyText,
+            part = BodyFocusPart.BODY,
+            tabLabel = "2. Body Action",
+            detail = bodyTip,
+            needsImprovement = bodyNeedsWork,
             seekFraction = 0.55f
         ),
         RallyCheckpoint(
-            tabLabel = "3. Legs (${avgKnee}°)",
-            detail = legsText,
+            part = BodyFocusPart.LEGS,
+            tabLabel = "3. Leg Loading",
+            detail = legsTip,
+            needsImprovement = legsNeedsWork,
             seekFraction = 0.80f
         )
     )
@@ -408,16 +436,14 @@ fun buildRallySummary(
     return RallySummary(
         durationSeconds = safeDuration,
         avgFormScore = avgScore,
-        avgKneeAngle = avgKnee,
-        avgElbowAngle = avgElbow,
-        avgTorsoAngle = avgTorso,
         cleanReps = cleanReps,
         totalReps = reps,
-        topAlert = topAlert,
-        alertCount = alertCount,
-        armsBreakdown = armsText,
-        bodyBreakdown = bodyText,
-        legsBreakdown = legsText,
+        swingNeedsWork = swingNeedsWork,
+        bodyNeedsWork = bodyNeedsWork,
+        legsNeedsWork = legsNeedsWork,
+        swingTip = swingTip,
+        bodyTip = bodyTip,
+        legsTip = legsTip,
         feedbackDetail = detail,
         checkpoints = checkpoints,
         trackedFrames = frames,
@@ -1438,7 +1464,7 @@ private fun ShotInfoBriefScreen(
             ) {
                 Column(modifier = Modifier.padding(20.dp)) {
                     Text(
-                        text = "Racket Path",
+                        text = "Swing Path",
                         color = NeonCyan,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold
@@ -1470,7 +1496,7 @@ private fun ShotInfoBriefScreen(
                     Spacer(modifier = Modifier.height(16.dp))
 
                     Text(
-                        text = "AI Checkpoints",
+                        text = "What AI Watches",
                         color = NeonGreen,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold
@@ -1659,7 +1685,7 @@ private fun AnalyzingProgressScreen(shotTitle: String) {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Tracking body joints, arms & legs frame-by-frame",
+                text = "Checking swing path, body rotation & leg loading",
                 color = NeonCyan,
                 fontSize = 14.sp,
                 textAlign = TextAlign.Center
@@ -2127,6 +2153,7 @@ fun GroundstrokeStickOverlay(
     landmarks: List<NormalizedLandmark>,
     hasAlert: Boolean = false,
     focusPart: BodyFocusPart? = null,
+    highlightNeedsWork: Boolean = false,
     videoAspectRatio: Float = 0f
 ) {
     if (landmarks.isEmpty()) return
@@ -2155,10 +2182,11 @@ fun GroundstrokeStickOverlay(
         }
 
         val baseColor = if (hasAlert) AlertOrange else NeonGreen
+        val focusColor = if (highlightNeedsWork) AlertOrange else NeonCyan
 
         fun drawSegmentList(pairs: List<Pair<Int, Int>>, highlight: Boolean) {
-            val segColor = if (highlight) NeonCyan else baseColor
-            val width = if (highlight) 7f else 5f
+            val segColor = if (highlight) focusColor else baseColor
+            val width = if (highlight) 7.5f else 4.5f
             pairs.forEach { (startIdx, endIdx) ->
                 val start = mapPoint(startIdx)
                 val end = mapPoint(endIdx)
@@ -2183,7 +2211,7 @@ fun GroundstrokeStickOverlay(
             if (pt != null) {
                 drawCircle(
                     color = Color.White,
-                    radius = 5.5f,
+                    radius = 5f,
                     center = pt
                 )
             }
@@ -2250,7 +2278,6 @@ fun RallyAnalysisReplayScreen(
     val context = LocalContext.current
     var hideUi by remember { mutableStateOf(false) }
     var selectedFocusPart by remember { mutableStateOf(BodyFocusPart.ARMS) }
-    var selectedCheckpointIndex by remember { mutableIntStateOf(0) }
 
     var playbackSpeed by remember { mutableFloatStateOf(0.5f) }
     var sliderPosition by remember { mutableFloatStateOf(0f) }
@@ -2302,8 +2329,24 @@ fun RallyAnalysisReplayScreen(
         interpolatePoseFrame(summary.trackedFrames, currentPosMs)
     }
 
+    val selectedCheckpointIndex = BodyFocusPart.entries.indexOf(selectedFocusPart).coerceAtLeast(0)
     val activeCheckpoint = summary.checkpoints.getOrElse(selectedCheckpointIndex) {
         summary.checkpoints.first()
+    }
+
+    val partNeedsWork = when (selectedFocusPart) {
+        BodyFocusPart.ARMS -> summary.swingNeedsWork
+        BodyFocusPart.BODY -> summary.bodyNeedsWork
+        BodyFocusPart.LEGS -> summary.legsNeedsWork
+    }
+
+    fun selectFocusAndSeek(part: BodyFocusPart, seekFraction: Float? = null) {
+        selectedFocusPart = part
+        if (seekFraction != null && videoDuration > 1L) {
+            val targetMs = (seekFraction * videoDuration).toLong()
+            sliderPosition = seekFraction
+            exoPlayer.seekTo(targetMs)
+        }
     }
 
     val shortShotLabel = remember(shotTitle) {
@@ -2414,13 +2457,16 @@ fun RallyAnalysisReplayScreen(
                     ) {
                         BodyFocusPart.entries.forEach { part ->
                             val selected = selectedFocusPart == part
-                            val activeColor = when (part) {
-                                BodyFocusPart.ARMS -> NeonCyan
-                                BodyFocusPart.BODY -> AmberGold
-                                BodyFocusPart.LEGS -> NeonGreen
+                            val needsWork = when (part) {
+                                BodyFocusPart.ARMS -> summary.swingNeedsWork
+                                BodyFocusPart.BODY -> summary.bodyNeedsWork
+                                BodyFocusPart.LEGS -> summary.legsNeedsWork
                             }
+                            val activeColor = if (needsWork) AlertOrange else NeonCyan
+                            val badgeColor = if (needsWork) AlertOrange else NeonGreen
+
                             Button(
-                                onClick = { selectedFocusPart = part },
+                                onClick = { selectFocusAndSeek(part) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(36.dp),
@@ -2430,9 +2476,32 @@ fun RallyAnalysisReplayScreen(
                                     containerColor = if (selected) activeColor else DarkCardBg,
                                     contentColor = if (selected) Color.Black else Color.White
                                 ),
-                                border = if (selected) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (selected) activeColor else badgeColor.copy(alpha = 0.45f)
+                                )
                             ) {
-                                Text(part.label, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .background(
+                                                if (selected) Color.Black else badgeColor,
+                                                CircleShape
+                                            )
+                                    )
+                                    Text(
+                                        text = part.label,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
@@ -2483,6 +2552,7 @@ fun RallyAnalysisReplayScreen(
                     landmarks = activePoseFrame?.landmarks.orEmpty(),
                     hasAlert = activePoseFrame?.alert != null,
                     focusPart = selectedFocusPart,
+                    highlightNeedsWork = partNeedsWork,
                     videoAspectRatio = videoAspectRatio
                 )
             }
@@ -2505,7 +2575,7 @@ fun RallyAnalysisReplayScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Joint Ref • Tip ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
+                                text = "Coaching Check • ${selectedCheckpointIndex + 1}/${summary.checkpoints.size}",
                                 color = Color.LightGray,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -2524,24 +2594,20 @@ fun RallyAnalysisReplayScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            summary.checkpoints.forEachIndexed { index, cp ->
-                                val selected = index == selectedCheckpointIndex
+                            summary.checkpoints.forEach { cp ->
+                                val selected = cp.part == selectedFocusPart
+                                val tabColor = if (cp.needsImprovement) AlertOrange else NeonCyan
                                 Surface(
                                     modifier = Modifier
                                         .weight(1f)
                                         .clickable {
-                                            selectedCheckpointIndex = index
-                                            if (videoDuration > 1L) {
-                                                val targetMs = (cp.seekFraction * videoDuration).toLong()
-                                                sliderPosition = cp.seekFraction
-                                                exoPlayer.seekTo(targetMs)
-                                            }
+                                            selectFocusAndSeek(cp.part, cp.seekFraction)
                                         },
                                     shape = RoundedCornerShape(12.dp),
-                                    color = if (selected) NeonCyan else DarkCardBg,
+                                    color = if (selected) tabColor else DarkCardBg,
                                     border = BorderStroke(
                                         1.dp,
-                                        if (selected) NeonCyan else Color.White.copy(alpha = 0.2f)
+                                        if (selected) tabColor else if (cp.needsImprovement) AlertOrange.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.2f)
                                     )
                                 ) {
                                     Text(
@@ -2560,6 +2626,7 @@ fun RallyAnalysisReplayScreen(
 
                         Spacer(modifier = Modifier.height(6.dp))
 
+                        val dotColor = if (activeCheckpoint.needsImprovement) AlertOrange else NeonGreen
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp),
@@ -2570,14 +2637,14 @@ fun RallyAnalysisReplayScreen(
                                     Box(
                                         modifier = Modifier
                                             .size(8.dp)
-                                            .background(NeonCyan, CircleShape)
+                                            .background(dotColor, CircleShape)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         text = activeCheckpoint.detail,
                                         color = Color.White,
                                         fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        fontWeight = FontWeight.SemiBold,
                                         lineHeight = 16.sp
                                     )
                                 }
