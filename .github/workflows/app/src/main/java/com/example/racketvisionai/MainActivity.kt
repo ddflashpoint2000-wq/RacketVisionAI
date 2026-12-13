@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -46,6 +47,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
@@ -78,6 +80,7 @@ import java.util.Optional
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -87,7 +90,7 @@ import kotlin.math.roundToInt
 
 private const val PRE_RALLY_SECONDS = 6
 private const val RALLY_DURATION_SECONDS = 60
-private const val MAX_ANALYZED_VIDEO_FRAMES = 240
+private const val MAX_ANALYZED_VIDEO_FRAMES = 96
 private const val MIN_LANDMARK_CONFIDENCE = 0.25f
 
 private val NeonGreen = Color(0xFF00E676)
@@ -134,11 +137,16 @@ enum class BackhandStyle(val shortCode: String, val label: String) {
     TWO_HANDED("2H", "Backhand: 2H")
 }
 
-enum class BodyFocusPart(val label: String, val tabTitle: String) {
-    ARMS("Swing Path", "Swing Path"),
-    BODY("Body Action", "Body Action"),
-    LEGS("Leg Loading", "Leg Loading")
+enum class BodyFocusPart(val label: String, val compactLabel: String, val tabTitle: String) {
+    ARMS("Swing Path", "Swing", "Swing Path"),
+    BODY("Body Action", "Body", "Body Action"),
+    LEGS("Leg Loading", "Legs", "Leg Loading")
 }
+
+data class AnalysisProgressState(
+    val progress: Float = 0f,
+    val estimatedSecondsLeft: Int = 3
+)
 
 data class ShotBriefInfo(
     val displayTitle: String,
@@ -360,7 +368,7 @@ fun buildRallySummary(
     val topAlert = topAlertEntry?.key ?: fallbackMetrics.habitAlert
 
     val reps = if (frames.isNotEmpty()) {
-        max(1, frames.size / 8)
+        max(1, frames.size / 6)
     } else {
         fallbackMetrics.totalReps
     }
@@ -451,6 +459,23 @@ fun buildRallySummary(
     )
 }
 
+private fun decodeFastVideoFrame(
+    retriever: MediaMetadataRetriever,
+    posMs: Long
+): Bitmap? {
+    val timeUs = posMs * 1000L
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        retriever.getScaledFrameAtTime(
+            timeUs,
+            MediaMetadataRetriever.OPTION_CLOSEST,
+            540,
+            960
+        )
+    } else {
+        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+    }
+}
+
 suspend fun analyzeVideoFileForPose(
     context: Context,
     videoUri: Uri,
@@ -458,12 +483,14 @@ suspend fun analyzeVideoFileForPose(
     stroke: StrokeType,
     shot: String,
     aiMode: AiMode,
-    isLeftHanded: Boolean
+    isLeftHanded: Boolean,
+    onProgress: (AnalysisProgressState) -> Unit = {}
 ): RallySummary = withContext(Dispatchers.Default) {
     val retriever = MediaMetadataRetriever()
     val tracked = mutableListOf<TrackedPoseFrame>()
     var durationMs = 1000L
     var aspectRatio = 0f
+    val startTimeMs = SystemClock.elapsedRealtime()
 
     var landmarker: PoseLandmarker? = null
     try {
@@ -483,13 +510,13 @@ suspend fun analyzeVideoFileForPose(
             .build()
         landmarker = PoseLandmarker.createFromOptions(context, options)
 
-        val stepMs = max(200L, durationMs / MAX_ANALYZED_VIDEO_FRAMES)
+        val stepMs = max(250L, durationMs / MAX_ANALYZED_VIDEO_FRAMES)
+        val totalSteps = max(1, ceil(durationMs.toDouble() / stepMs.toDouble()).toInt().coerceAtMost(MAX_ANALYZED_VIDEO_FRAMES))
+
         var posMs = 0L
+        var stepIndex = 0
         while (posMs <= durationMs && tracked.size < MAX_ANALYZED_VIDEO_FRAMES) {
-            val frameBitmap = retriever.getFrameAtTime(
-                posMs * 1000L,
-                MediaMetadataRetriever.OPTION_CLOSEST
-            )
+            val frameBitmap = decodeFastVideoFrame(retriever, posMs)
             if (frameBitmap != null) {
                 try {
                     if (aspectRatio <= 0f && frameBitmap.width > 0 && frameBitmap.height > 0) {
@@ -517,6 +544,16 @@ suspend fun analyzeVideoFileForPose(
                     frameBitmap.recycle()
                 }
             }
+
+            stepIndex++
+            val fraction = (stepIndex.toFloat() / totalSteps.toFloat()).coerceIn(0.02f, 0.99f)
+            val elapsedSec = max(0.15f, (SystemClock.elapsedRealtime() - startTimeMs) / 1000f)
+            val estimatedTotalSec = elapsedSec / fraction
+            val estLeft = max(1, ceil((estimatedTotalSec - elapsedSec).toDouble()).toInt())
+            withContext(Dispatchers.Main) {
+                onProgress(AnalysisProgressState(progress = fraction, estimatedSecondsLeft = estLeft))
+            }
+
             posMs += stepMs
         }
     } catch (_: Exception) {
@@ -526,6 +563,10 @@ suspend fun analyzeVideoFileForPose(
             retriever.release()
         } catch (_: Exception) {
         }
+    }
+
+    withContext(Dispatchers.Main) {
+        onProgress(AnalysisProgressState(progress = 1f, estimatedSecondsLeft = 0))
     }
 
     val durationSec = (durationMs / 1000L).toInt().coerceAtLeast(1)
@@ -723,6 +764,7 @@ fun RacketVisionApp() {
     var replayUri by remember { mutableStateOf<Uri?>(null) }
     var replaySummary by remember { mutableStateOf<RallySummary?>(null) }
     var isAnalyzingImported by remember { mutableStateOf(false) }
+    var analysisProgress by remember { mutableStateOf(AnalysisProgressState()) }
 
     val handLabel = if (isLeftHanded) "Left-Handed" else "Right-Handed"
 
@@ -731,6 +773,7 @@ fun RacketVisionApp() {
     ) { pickedUri: Uri? ->
         if (pickedUri != null) {
             replayUri = pickedUri
+            analysisProgress = AnalysisProgressState(progress = 0.03f, estimatedSecondsLeft = 3)
             isAnalyzingImported = true
         }
     }
@@ -745,14 +788,18 @@ fun RacketVisionApp() {
                 stroke = selectedStroke,
                 shot = selectedShot,
                 aiMode = aiMode,
-                isLeftHanded = isLeftHanded
+                isLeftHanded = isLeftHanded,
+                onProgress = { state -> analysisProgress = state }
             )
             isAnalyzingImported = false
         }
     }
 
     if (isAnalyzingImported && replayUri != null) {
-        AnalyzingProgressScreen(shotTitle = selectedShot)
+        AnalyzingProgressScreen(
+            shotTitle = selectedShot,
+            progressState = analysisProgress
+        )
         return
     }
 
@@ -1665,17 +1712,25 @@ private fun RallyStartOrImportScreen(
 }
 
 @Composable
-private fun AnalyzingProgressScreen(shotTitle: String) {
+private fun AnalyzingProgressScreen(
+    shotTitle: String,
+    progressState: AnalysisProgressState
+) {
+    val pct = (progressState.progress * 100f).roundToInt().coerceIn(0, 100)
+    val timeLeftLabel = if (pct >= 100 || progressState.estimatedSecondsLeft <= 0) {
+        "Almost done..."
+    } else {
+        "~${progressState.estimatedSecondsLeft}s left • $pct%"
+    }
+
     CourtBackdrop {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(24.dp),
+                .padding(horizontal = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            CircularProgressIndicator(color = NeonGreen, strokeWidth = 4.dp)
-            Spacer(modifier = Modifier.height(20.dp))
             Text(
                 text = "Analyzing $shotTitle...",
                 color = Color.White,
@@ -1689,6 +1744,39 @@ private fun AnalyzingProgressScreen(shotTitle: String) {
                 color = NeonCyan,
                 fontSize = 14.sp,
                 textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(28.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Estimated time remaining",
+                    color = Color.White.copy(alpha = 0.8f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = timeLeftLabel,
+                    color = NeonGreen,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            LinearProgressIndicator(
+                progress = { progressState.progress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+                    .clip(CircleShape),
+                color = NeonGreen,
+                trackColor = DarkCardBg
             )
         }
     }
@@ -2268,6 +2356,39 @@ private fun interpolatePoseFrame(
 }
 
 @Composable
+private fun CompactPlayStopIcon(
+    isPlaying: Boolean,
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier.size(16.dp)) {
+        val w = size.width
+        val h = size.height
+        if (isPlaying) {
+            val barWidth = w * 0.24f
+            drawRect(
+                color = tint,
+                topLeft = Offset(w * 0.2f, h * 0.16f),
+                size = androidx.compose.ui.geometry.Size(barWidth, h * 0.68f)
+            )
+            drawRect(
+                color = tint,
+                topLeft = Offset(w * 0.56f, h * 0.16f),
+                size = androidx.compose.ui.geometry.Size(barWidth, h * 0.68f)
+            )
+        } else {
+            val path = androidx.compose.ui.graphics.Path().apply {
+                moveTo(w * 0.24f, h * 0.16f)
+                lineTo(w * 0.82f, h * 0.50f)
+                lineTo(w * 0.24f, h * 0.84f)
+                close()
+            }
+            drawPath(path = path, color = tint)
+        }
+    }
+}
+
+@Composable
 fun RallyAnalysisReplayScreen(
     videoUri: Uri,
     shotTitle: String,
@@ -2280,6 +2401,7 @@ fun RallyAnalysisReplayScreen(
     var selectedFocusPart by remember { mutableStateOf(BodyFocusPart.ARMS) }
 
     var playbackSpeed by remember { mutableFloatStateOf(0.5f) }
+    var isPlaying by remember { mutableStateOf(true) }
     var sliderPosition by remember { mutableFloatStateOf(0f) }
     var videoDuration by remember { mutableLongStateOf(1L) }
     var videoAspectRatio by remember { mutableFloatStateOf(summary.videoAspectRatio) }
@@ -2302,6 +2424,10 @@ fun RallyAnalysisReplayScreen(
                     val rawRatio = videoSize.width.toFloat() / videoSize.height.toFloat()
                     videoAspectRatio = if (rot == 90 || rot == 270) 1f / rawRatio else rawRatio
                 }
+            }
+
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
             }
         }
         exoPlayer.addListener(listener)
@@ -2346,6 +2472,17 @@ fun RallyAnalysisReplayScreen(
             val targetMs = (seekFraction * videoDuration).toLong()
             sliderPosition = seekFraction
             exoPlayer.seekTo(targetMs)
+        }
+    }
+
+    fun togglePlayPause() {
+        if (exoPlayer.isPlaying) {
+            exoPlayer.pause()
+            isPlaying = false
+        } else {
+            exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+            exoPlayer.play()
+            isPlaying = true
         }
     }
 
@@ -2507,12 +2644,41 @@ fun RallyAnalysisReplayScreen(
                     }
                 }
             } else {
-                Box(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(12.dp),
-                    contentAlignment = Alignment.TopEnd
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        BodyFocusPart.entries.forEach { part ->
+                            val selected = selectedFocusPart == part
+                            val needsWork = when (part) {
+                                BodyFocusPart.ARMS -> summary.swingNeedsWork
+                                BodyFocusPart.BODY -> summary.bodyNeedsWork
+                                BodyFocusPart.LEGS -> summary.legsNeedsWork
+                            }
+                            val pillColor = if (needsWork) AlertOrange else NeonCyan
+                            Surface(
+                                shape = CircleShape,
+                                color = if (selected) pillColor else DarkPillBg,
+                                border = BorderStroke(1.dp, pillColor.copy(alpha = 0.65f)),
+                                modifier = Modifier.clickable { selectFocusAndSeek(part) }
+                            ) {
+                                Text(
+                                    text = part.compactLabel,
+                                    color = if (selected) Color.Black else Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+
                     Surface(
                         shape = CircleShape,
                         color = DarkPillBg,
@@ -2523,6 +2689,8 @@ fun RallyAnalysisReplayScreen(
                             color = NeonGreen,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
@@ -2673,8 +2841,36 @@ fun RallyAnalysisReplayScreen(
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isPlaying) AlertOrange else NeonGreen,
+                                modifier = Modifier
+                                    .height(38.dp)
+                                    .clickable { togglePlayPause() }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    CompactPlayStopIcon(
+                                        isPlaying = isPlaying,
+                                        tint = Color.Black
+                                    )
+                                    Text(
+                                        text = if (isPlaying) "Pause" else "Play",
+                                        color = Color.Black,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+
                             listOf(0.25f to "0.25x", 0.5f to "0.5x", 1.0f to "1.0x").forEach { (speed, label) ->
                                 val selected = abs(playbackSpeed - speed) < 0.01f
                                 Button(
@@ -2703,6 +2899,40 @@ fun RallyAnalysisReplayScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (isPlaying) AlertOrange else NeonGreen,
+                        modifier = Modifier
+                            .height(42.dp)
+                            .clickable { togglePlayPause() }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CompactPlayStopIcon(
+                                isPlaying = isPlaying,
+                                tint = Color.Black
+                            )
+                            Text(
+                                text = if (isPlaying) "Stop" else "Play",
+                                color = Color.Black,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
