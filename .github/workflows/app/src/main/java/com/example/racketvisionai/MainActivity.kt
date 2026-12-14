@@ -6,7 +6,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.media.AudioManager
@@ -71,7 +70,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.compose.viewModel as composeViewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -1076,14 +1075,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            RacketVisionApp(viewModel = viewModel)
+            RacketVisionApp(appViewModel = viewModel)
         }
     }
 }
 
 @Composable
 fun RacketVisionApp(
-    viewModel: RacketVisionViewModel = viewModel()
+    appViewModel: RacketVisionViewModel = composeViewModel()
 ) {
     val context = LocalContext.current
     var hasPermissions by remember {
@@ -1122,15 +1121,15 @@ fun RacketVisionApp(
         return
     }
 
-    val currentRoute by viewModel.currentRoute.collectAsState()
-    val isLeftHanded by viewModel.isLeftHanded.collectAsState()
-    val aiMode by viewModel.aiMode.collectAsState()
-    val selectedSport by viewModel.selectedSport.collectAsState()
-    val selectedStroke by viewModel.selectedStroke.collectAsState()
-    val selectedShot by viewModel.selectedShot.collectAsState()
-    val backhandStyle by viewModel.backhandStyle.collectAsState()
-    val filmingOrientation by viewModel.filmingOrientation.collectAsState()
-    val recordAudio by viewModel.recordAudio.collectAsState()
+    val currentRoute by appViewModel.currentRoute.collectAsState()
+    val isLeftHanded by appViewModel.isLeftHanded.collectAsState()
+    val aiMode by appViewModel.aiMode.collectAsState()
+    val selectedSport by appViewModel.selectedSport.collectAsState()
+    val selectedStroke by appViewModel.selectedStroke.collectAsState()
+    val selectedShot by appViewModel.selectedShot.collectAsState()
+    val backhandStyle by appViewModel.backhandStyle.collectAsState()
+    val filmingOrientation by appViewModel.filmingOrientation.collectAsState()
+    val recordAudio by appViewModel.recordAudio.collectAsState()
 
     var replayUri by remember { mutableStateOf<Uri?>(null) }
     var replaySummary by remember { mutableStateOf<RallySummary?>(null) }
@@ -1196,7 +1195,7 @@ fun RacketVisionApp(
             onMainMenu = {
                 replayUri = null
                 replaySummary = null
-                viewModel.resetToMainMenu()
+                appViewModel.resetToMainMenu()
             },
             onClose = {
                 replayUri = null
@@ -1210,25 +1209,25 @@ fun RacketVisionApp(
         AppRoute.START_HAND_AI -> DominantHandAiStartScreen(
             isLeftHanded = isLeftHanded,
             aiMode = aiMode,
-            onSelectHand = { lefty -> viewModel.selectHand(lefty) },
-            onSelectAiMode = { mode -> viewModel.setAiMode(mode) }
+            onSelectHand = { lefty -> appViewModel.selectHand(lefty) },
+            onSelectAiMode = { mode -> appViewModel.setAiMode(mode) }
         )
 
         AppRoute.SELECT_SPORT -> GripStyleSportScreen(
             handLabel = handLabel,
             aiMode = aiMode,
-            onSelectSport = { sport -> viewModel.selectSport(sport) },
-            onMainMenu = { viewModel.resetToMainMenu() }
+            onSelectSport = { sport -> appViewModel.selectSport(sport) },
+            onMainMenu = { appViewModel.resetToMainMenu() }
         )
 
         AppRoute.SELECT_STROKE -> GripStyleStrokeScreen(
             sport = selectedSport,
             handLabel = handLabel,
             backhandStyle = backhandStyle,
-            onBackhandStyleChange = { viewModel.setBackhandStyle(it) },
-            onBackToSport = { viewModel.setRoute(AppRoute.SELECT_SPORT) },
-            onMainMenu = { viewModel.resetToMainMenu() },
-            onSelectStroke = { stroke -> viewModel.selectStroke(stroke) }
+            onBackhandStyleChange = { appViewModel.setBackhandStyle(it) },
+            onBackToSport = { appViewModel.setRoute(AppRoute.SELECT_SPORT) },
+            onMainMenu = { appViewModel.resetToMainMenu() },
+            onSelectStroke = { stroke -> appViewModel.selectStroke(stroke) }
         )
 
         AppRoute.SELECT_SHOT -> GripStyleShotScreen(
@@ -1236,9 +1235,9 @@ fun RacketVisionApp(
             stroke = selectedStroke,
             handLabel = handLabel,
             shots = shotsFor(selectedSport, selectedStroke, backhandStyle),
-            onBackToStroke = { viewModel.setRoute(AppRoute.SELECT_STROKE) },
-            onMainMenu = { viewModel.resetToMainMenu() },
-            onSelectShot = { shot -> viewModel.selectShot(shot) }
+            onBackToStroke = { appViewModel.setRoute(AppRoute.SELECT_STROKE) },
+            onMainMenu = { appViewModel.resetToMainMenu() },
+            onSelectShot = { shot -> appViewModel.selectShot(shot) }
         )
 
         AppRoute.SHOT_BRIEF -> ShotInfoBriefScreen(
@@ -1246,9 +1245,9 @@ fun RacketVisionApp(
             stroke = selectedStroke,
             shot = selectedShot,
             handLabel = handLabel,
-            onBackToShot = { viewModel.setRoute(AppRoute.SELECT_SHOT) },
-            onMainMenu = { viewModel.resetToMainMenu() },
-            onOpenRallyOptions = { viewModel.setRoute(AppRoute.RALLY_READY) }
+            onBackToShot = { appViewModel.setRoute(AppRoute.SELECT_SHOT) },
+            onMainMenu = { appViewModel.resetToMainMenu() },
+            onOpenRallyOptions = { appViewModel.setRoute(AppRoute.RALLY_READY) }
         )
 
         AppRoute.RALLY_READY -> RallyStartOrImportScreen(
@@ -1257,9 +1256,9 @@ fun RacketVisionApp(
             shot = selectedShot,
             handLabel = handLabel,
             aiMode = aiMode,
-            onBackToBrief = { viewModel.setRoute(AppRoute.SHOT_BRIEF) },
-            onMainMenu = { viewModel.resetToMainMenu() },
-            onStartRecordingFlow = { viewModel.setRoute(AppRoute.CAMERA_RALLY) },
+            onBackToBrief = { appViewModel.setRoute(AppRoute.SHOT_BRIEF) },
+            onMainMenu = { appViewModel.resetToMainMenu() },
+            onStartRecordingFlow = { appViewModel.setRoute(AppRoute.CAMERA_RALLY) },
             onImportVideo = { importVideoLauncher.launch("video/*") }
         )
 
@@ -1271,14 +1270,14 @@ fun RacketVisionApp(
             isLeftHanded = isLeftHanded,
             aiMode = aiMode,
             orientation = filmingOrientation,
-            onOrientationChange = { viewModel.setFilmingOrientation(it) },
+            onOrientationChange = { appViewModel.setFilmingOrientation(it) },
             recordAudio = recordAudio,
-            onRecordAudioChange = { viewModel.setRecordAudio(it) },
+            onRecordAudioChange = { appViewModel.setRecordAudio(it) },
             onBackToReady = {
-                viewModel.setFilmingOrientation(FilmingOrientation.VERTICAL)
-                viewModel.setRoute(AppRoute.RALLY_READY)
+                appViewModel.setFilmingOrientation(FilmingOrientation.VERTICAL)
+                appViewModel.setRoute(AppRoute.RALLY_READY)
             },
-            onMainMenu = { viewModel.resetToMainMenu() },
+            onMainMenu = { appViewModel.resetToMainMenu() },
             onRecordingAnalyzed = { uri, summary ->
                 replayUri = uri
                 replaySummary = summary
