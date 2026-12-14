@@ -100,6 +100,7 @@ import kotlin.math.roundToInt
 
 private const val PRE_RALLY_SECONDS = 6
 private const val HOLD_LOCK_MAX_MS = 1800L
+private const val POST_LOCK_DELAY_SECONDS = 3
 private const val RALLY_DURATION_SECONDS = 60
 private const val MAX_ANALYZED_VIDEO_FRAMES = 96
 private const val MIN_LANDMARK_CONFIDENCE = 0.25f
@@ -2024,7 +2025,7 @@ private fun RallyStartOrImportScreen(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "6s countdown → hold racket/paddle to lock → bleep + 60s capture",
+                    text = "6s countdown → hold racket/paddle → 3s set buffer → bleep + 60s capture",
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 14.sp,
                     textAlign = TextAlign.Center
@@ -2047,8 +2048,8 @@ private fun RallyStartOrImportScreen(
                     )
                 ) {
                     Text(
-                        text = "START RECORDING (6S → LOCK → 60S)",
-                        fontSize = 13.sp,
+                        text = "START RECORDING (6S → LOCK → 3S → 60S)",
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -2162,7 +2163,7 @@ private fun AnalyzingProgressScreen(
 }
 
 // ==========================================
-// 4. MAIN RECORDING SCREEN (6S -> HOLD LOCK -> BLEEP + 60S)
+// 4. MAIN RECORDING SCREEN (6S -> HOLD LOCK -> 3S -> BLEEP + 60S)
 // ==========================================
 
 @Composable
@@ -2191,6 +2192,8 @@ fun GroundstrokeCameraScreen(
     var prepSecondsRemaining by remember { mutableIntStateOf(PRE_RALLY_SECONDS) }
     var isHoldingLock by remember { mutableStateOf(false) }
     var trackingLocked by remember { mutableStateOf(false) }
+    var isWaitingBeforeRecord by remember { mutableStateOf(false) }
+    var postLockSecondsRemaining by remember { mutableIntStateOf(POST_LOCK_DELAY_SECONDS) }
 
     var isRecording by remember { mutableStateOf(false) }
     var secondsRemaining by remember { mutableIntStateOf(RALLY_DURATION_SECONDS) }
@@ -2266,6 +2269,8 @@ fun GroundstrokeCameraScreen(
         hasStartedCountdown = false
         isHoldingLock = false
         trackingLocked = false
+        isWaitingBeforeRecord = false
+        postLockSecondsRemaining = POST_LOCK_DELAY_SECONDS
         activeRecording?.stop()
         activeRecording = null
         isRecording = false
@@ -2319,8 +2324,9 @@ fun GroundstrokeCameraScreen(
     }
 
     fun triggerCountdownThenRecord() {
-        if (isRecording || hasStartedCountdown || isHoldingLock) return
+        if (isRecording || hasStartedCountdown || isHoldingLock || isWaitingBeforeRecord) return
         trackingLocked = false
+        postLockSecondsRemaining = POST_LOCK_DELAY_SECONDS
         prepSecondsRemaining = PRE_RALLY_SECONDS
         hasStartedCountdown = true
     }
@@ -2357,10 +2363,25 @@ fun GroundstrokeCameraScreen(
                 val holdElapsed = lockedAt?.let { now - it } ?: 0L
                 if ((lockedAt != null && holdElapsed >= 750L) || (now - startedAt >= HOLD_LOCK_MAX_MS)) {
                     isHoldingLock = false
-                    beginSixtySecondCapture()
+                    postLockSecondsRemaining = POST_LOCK_DELAY_SECONDS
+                    isWaitingBeforeRecord = true
                     break
                 }
                 delay(80L)
+            }
+        }
+    }
+
+    LaunchedEffect(isWaitingBeforeRecord) {
+        if (isWaitingBeforeRecord) {
+            postLockSecondsRemaining = POST_LOCK_DELAY_SECONDS
+            while (isWaitingBeforeRecord && postLockSecondsRemaining > 0) {
+                delay(1000L)
+                postLockSecondsRemaining -= 1
+            }
+            if (isWaitingBeforeRecord && postLockSecondsRemaining <= 0) {
+                isWaitingBeforeRecord = false
+                beginSixtySecondCapture()
             }
         }
     }
@@ -2468,6 +2489,7 @@ fun GroundstrokeCameraScreen(
                     val timerText = when {
                         hasStartedCountdown -> "COUNTDOWN ${prepSecondsRemaining}S"
                         isHoldingLock -> "LOCKING TRACKING..."
+                        isWaitingBeforeRecord -> "STARTING IN ${postLockSecondsRemaining}S"
                         isRecording -> {
                             val mins = secondsRemaining / 60
                             val secs = secondsRemaining % 60
@@ -2477,7 +2499,7 @@ fun GroundstrokeCameraScreen(
                     }
                     Text(
                         text = timerText,
-                        color = if (hasStartedCountdown || isHoldingLock) AmberGold else Color.White,
+                        color = if (hasStartedCountdown || isHoldingLock || isWaitingBeforeRecord) AmberGold else Color.White,
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 13.sp,
                         maxLines = 1,
@@ -2611,7 +2633,7 @@ fun GroundstrokeCameraScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Hold racket/paddle up next for bleep + 60s",
+                    text = "Hold racket/paddle up next to lock tracking",
                     color = Color.LightGray,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
@@ -2636,11 +2658,42 @@ fun GroundstrokeCameraScreen(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = if (trackingLocked) {
-                        "Bleep + 60s rally starting..."
+                        "Get set — ${POST_LOCK_DELAY_SECONDS}s buffer before bleep + 60s"
                     } else {
-                        "Hold steady so tracking locks before the bleep"
+                        "Hold steady so tracking locks before the buffer"
                     },
                     color = Color.White,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+        } else if (isWaitingBeforeRecord) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .background(Color(0xD907120F), RoundedCornerShape(24.dp))
+                    .border(1.5.dp, NeonGreen, RoundedCornerShape(24.dp))
+                    .padding(horizontal = 32.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = "TRACKING LOCKED • GET SET",
+                    color = NeonGreen,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "$postLockSecondsRemaining",
+                    color = Color.White,
+                    fontSize = 48.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Filming starts at bleep",
+                    color = Color.LightGray,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
                 )
@@ -2652,7 +2705,7 @@ fun GroundstrokeCameraScreen(
                 if (isRecording) {
                     playCourtBleep(isStartTone = false)
                     cleanupRecordingState()
-                } else if (!hasStartedCountdown && !isHoldingLock) {
+                } else if (!hasStartedCountdown && !isHoldingLock && !isWaitingBeforeRecord) {
                     triggerCountdownThenRecord()
                 }
             },
@@ -2668,15 +2721,16 @@ fun GroundstrokeCameraScreen(
         ) {
             val btnText = when {
                 isRecording -> "STOP & ANALYZE RALLY"
+                isWaitingBeforeRecord -> "STARTING IN ${postLockSecondsRemaining}S..."
                 isHoldingLock -> "HOLD UP TO LOCK..."
                 hasStartedCountdown -> "COUNTDOWN (${prepSecondsRemaining}S)..."
-                else -> "START (6S → LOCK → 60S)"
+                else -> "START (6S → LOCK → 3S → 60S)"
             }
             Text(
                 text = btnText,
                 color = if (isRecording) Color.White else Color.Black,
                 fontWeight = FontWeight.ExtraBold,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 maxLines = 1,
                 softWrap = false,
                 modifier = Modifier.padding(horizontal = 12.dp)
