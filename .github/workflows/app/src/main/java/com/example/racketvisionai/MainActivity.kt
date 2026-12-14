@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.media.AudioManager
@@ -25,6 +26,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -67,6 +69,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -81,6 +86,7 @@ import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import java.util.Optional
 import java.util.concurrent.Executors
@@ -366,6 +372,77 @@ data class RallySummary(
     val trackedFrames: List<TrackedPoseFrame> = emptyList(),
     val videoAspectRatio: Float = 0f
 )
+
+class RacketVisionViewModel(
+    private val savedStateHandle: SavedStateHandle
+) : ViewModel() {
+    val currentRoute: StateFlow<AppRoute> =
+        savedStateHandle.getStateFlow("currentRoute", AppRoute.START_HAND_AI)
+    val isLeftHanded: StateFlow<Boolean> =
+        savedStateHandle.getStateFlow("isLeftHanded", false)
+    val aiMode: StateFlow<AiMode> =
+        savedStateHandle.getStateFlow("aiMode", AiMode.ONLINE)
+    val selectedSport: StateFlow<RacketSport> =
+        savedStateHandle.getStateFlow("selectedSport", RacketSport.TENNIS)
+    val selectedStroke: StateFlow<StrokeType> =
+        savedStateHandle.getStateFlow("selectedStroke", StrokeType.FOREHAND)
+    val selectedShot: StateFlow<String> =
+        savedStateHandle.getStateFlow("selectedShot", "TOPSPIN FOREHAND")
+    val backhandStyle: StateFlow<BackhandStyle> =
+        savedStateHandle.getStateFlow("backhandStyle", BackhandStyle.ONE_HANDED)
+    val filmingOrientation: StateFlow<FilmingOrientation> =
+        savedStateHandle.getStateFlow("filmingOrientation", FilmingOrientation.VERTICAL)
+    val recordAudio: StateFlow<Boolean> =
+        savedStateHandle.getStateFlow("recordAudio", true)
+
+    fun setRoute(route: AppRoute) {
+        savedStateHandle["currentRoute"] = route
+    }
+
+    fun selectHand(lefty: Boolean) {
+        savedStateHandle["isLeftHanded"] = lefty
+        savedStateHandle["currentRoute"] = AppRoute.SELECT_SPORT
+    }
+
+    fun setAiMode(mode: AiMode) {
+        savedStateHandle["aiMode"] = mode
+    }
+
+    fun selectSport(sport: RacketSport) {
+        savedStateHandle["selectedSport"] = sport
+        savedStateHandle["currentRoute"] = AppRoute.SELECT_STROKE
+    }
+
+    fun setBackhandStyle(style: BackhandStyle) {
+        savedStateHandle["backhandStyle"] = style
+    }
+
+    fun selectStroke(stroke: StrokeType) {
+        val sport = selectedSport.value
+        val bh = backhandStyle.value
+        savedStateHandle["selectedStroke"] = stroke
+        savedStateHandle["selectedShot"] = shotsFor(sport, stroke, bh).first()
+        savedStateHandle["currentRoute"] = AppRoute.SELECT_SHOT
+    }
+
+    fun selectShot(shot: String) {
+        savedStateHandle["selectedShot"] = shot
+        savedStateHandle["currentRoute"] = AppRoute.SHOT_BRIEF
+    }
+
+    fun setFilmingOrientation(orientation: FilmingOrientation) {
+        savedStateHandle["filmingOrientation"] = orientation
+    }
+
+    fun setRecordAudio(enabled: Boolean) {
+        savedStateHandle["recordAudio"] = enabled
+    }
+
+    fun resetToMainMenu() {
+        savedStateHandle["filmingOrientation"] = FilmingOrientation.VERTICAL
+        savedStateHandle["currentRoute"] = AppRoute.START_HAND_AI
+    }
+}
 
 private fun isLandmarkConfident(lm: NormalizedLandmark): Boolean {
     val vis = lm.visibility().orElse(1f)
@@ -994,16 +1071,20 @@ class GroundstrokeAnalyzer(
 // ==========================================
 
 class MainActivity : ComponentActivity() {
+    private val viewModel: RacketVisionViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            RacketVisionApp()
+            RacketVisionApp(viewModel = viewModel)
         }
     }
 }
 
 @Composable
-fun RacketVisionApp() {
+fun RacketVisionApp(
+    viewModel: RacketVisionViewModel = viewModel()
+) {
     val context = LocalContext.current
     var hasPermissions by remember {
         mutableStateOf(
@@ -1041,24 +1122,28 @@ fun RacketVisionApp() {
         return
     }
 
-    var currentRoute by remember { mutableStateOf(AppRoute.START_HAND_AI) }
-    var isLeftHanded by remember { mutableStateOf(false) }
-    var aiMode by remember { mutableStateOf(AiMode.ONLINE) }
-    var selectedSport by remember { mutableStateOf(RacketSport.TENNIS) }
-    var selectedStroke by remember { mutableStateOf(StrokeType.FOREHAND) }
-    var selectedShot by remember { mutableStateOf("TOPSPIN FOREHAND") }
-    var backhandStyle by remember { mutableStateOf(BackhandStyle.ONE_HANDED) }
-    var filmingOrientation by remember { mutableStateOf(FilmingOrientation.VERTICAL) }
+    val currentRoute by viewModel.currentRoute.collectAsState()
+    val isLeftHanded by viewModel.isLeftHanded.collectAsState()
+    val aiMode by viewModel.aiMode.collectAsState()
+    val selectedSport by viewModel.selectedSport.collectAsState()
+    val selectedStroke by viewModel.selectedStroke.collectAsState()
+    val selectedShot by viewModel.selectedShot.collectAsState()
+    val backhandStyle by viewModel.backhandStyle.collectAsState()
+    val filmingOrientation by viewModel.filmingOrientation.collectAsState()
+    val recordAudio by viewModel.recordAudio.collectAsState()
 
     var replayUri by remember { mutableStateOf<Uri?>(null) }
     var replaySummary by remember { mutableStateOf<RallySummary?>(null) }
     var isAnalyzingImported by remember { mutableStateOf(false) }
     var analysisProgress by remember { mutableStateOf(AnalysisProgressState()) }
 
-    LaunchedEffect(currentRoute, filmingOrientation, replayUri) {
+    val shouldRotateToLandscape =
+        (currentRoute == AppRoute.CAMERA_RALLY || replayUri != null) &&
+            filmingOrientation == FilmingOrientation.HORIZONTAL
+
+    LaunchedEffect(shouldRotateToLandscape) {
         val act = context.findActivity() ?: return@LaunchedEffect
-        val shouldRotate = currentRoute == AppRoute.CAMERA_RALLY || replayUri != null
-        act.requestedOrientation = if (shouldRotate && filmingOrientation == FilmingOrientation.HORIZONTAL) {
+        act.requestedOrientation = if (shouldRotateToLandscape) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -1109,10 +1194,9 @@ fun RacketVisionApp() {
             summary = replaySummary!!,
             filmingOrientation = filmingOrientation,
             onMainMenu = {
-                filmingOrientation = FilmingOrientation.VERTICAL
                 replayUri = null
                 replaySummary = null
-                currentRoute = AppRoute.START_HAND_AI
+                viewModel.resetToMainMenu()
             },
             onClose = {
                 replayUri = null
@@ -1126,38 +1210,25 @@ fun RacketVisionApp() {
         AppRoute.START_HAND_AI -> DominantHandAiStartScreen(
             isLeftHanded = isLeftHanded,
             aiMode = aiMode,
-            onSelectHand = { lefty ->
-                isLeftHanded = lefty
-                currentRoute = AppRoute.SELECT_SPORT
-            },
-            onSelectAiMode = { mode ->
-                aiMode = mode
-            }
+            onSelectHand = { lefty -> viewModel.selectHand(lefty) },
+            onSelectAiMode = { mode -> viewModel.setAiMode(mode) }
         )
 
         AppRoute.SELECT_SPORT -> GripStyleSportScreen(
             handLabel = handLabel,
             aiMode = aiMode,
-            onSelectSport = { sport ->
-                selectedSport = sport
-                currentRoute = AppRoute.SELECT_STROKE
-            },
-            onMainMenu = { currentRoute = AppRoute.START_HAND_AI }
+            onSelectSport = { sport -> viewModel.selectSport(sport) },
+            onMainMenu = { viewModel.resetToMainMenu() }
         )
 
         AppRoute.SELECT_STROKE -> GripStyleStrokeScreen(
             sport = selectedSport,
             handLabel = handLabel,
             backhandStyle = backhandStyle,
-            onBackhandStyleChange = { backhandStyle = it },
-            onBackToSport = { currentRoute = AppRoute.SELECT_SPORT },
-            onMainMenu = { currentRoute = AppRoute.START_HAND_AI },
-            onSelectStroke = { stroke ->
-                selectedStroke = stroke
-                val availableShots = shotsFor(selectedSport, stroke, backhandStyle)
-                selectedShot = availableShots.first()
-                currentRoute = AppRoute.SELECT_SHOT
-            }
+            onBackhandStyleChange = { viewModel.setBackhandStyle(it) },
+            onBackToSport = { viewModel.setRoute(AppRoute.SELECT_SPORT) },
+            onMainMenu = { viewModel.resetToMainMenu() },
+            onSelectStroke = { stroke -> viewModel.selectStroke(stroke) }
         )
 
         AppRoute.SELECT_SHOT -> GripStyleShotScreen(
@@ -1165,12 +1236,9 @@ fun RacketVisionApp() {
             stroke = selectedStroke,
             handLabel = handLabel,
             shots = shotsFor(selectedSport, selectedStroke, backhandStyle),
-            onBackToStroke = { currentRoute = AppRoute.SELECT_STROKE },
-            onMainMenu = { currentRoute = AppRoute.START_HAND_AI },
-            onSelectShot = { shot ->
-                selectedShot = shot
-                currentRoute = AppRoute.SHOT_BRIEF
-            }
+            onBackToStroke = { viewModel.setRoute(AppRoute.SELECT_STROKE) },
+            onMainMenu = { viewModel.resetToMainMenu() },
+            onSelectShot = { shot -> viewModel.selectShot(shot) }
         )
 
         AppRoute.SHOT_BRIEF -> ShotInfoBriefScreen(
@@ -1178,9 +1246,9 @@ fun RacketVisionApp() {
             stroke = selectedStroke,
             shot = selectedShot,
             handLabel = handLabel,
-            onBackToShot = { currentRoute = AppRoute.SELECT_SHOT },
-            onMainMenu = { currentRoute = AppRoute.START_HAND_AI },
-            onOpenRallyOptions = { currentRoute = AppRoute.RALLY_READY }
+            onBackToShot = { viewModel.setRoute(AppRoute.SELECT_SHOT) },
+            onMainMenu = { viewModel.resetToMainMenu() },
+            onOpenRallyOptions = { viewModel.setRoute(AppRoute.RALLY_READY) }
         )
 
         AppRoute.RALLY_READY -> RallyStartOrImportScreen(
@@ -1189,9 +1257,9 @@ fun RacketVisionApp() {
             shot = selectedShot,
             handLabel = handLabel,
             aiMode = aiMode,
-            onBackToBrief = { currentRoute = AppRoute.SHOT_BRIEF },
-            onMainMenu = { currentRoute = AppRoute.START_HAND_AI },
-            onStartRecordingFlow = { currentRoute = AppRoute.CAMERA_RALLY },
+            onBackToBrief = { viewModel.setRoute(AppRoute.SHOT_BRIEF) },
+            onMainMenu = { viewModel.resetToMainMenu() },
+            onStartRecordingFlow = { viewModel.setRoute(AppRoute.CAMERA_RALLY) },
             onImportVideo = { importVideoLauncher.launch("video/*") }
         )
 
@@ -1203,15 +1271,14 @@ fun RacketVisionApp() {
             isLeftHanded = isLeftHanded,
             aiMode = aiMode,
             orientation = filmingOrientation,
-            onOrientationChange = { filmingOrientation = it },
+            onOrientationChange = { viewModel.setFilmingOrientation(it) },
+            recordAudio = recordAudio,
+            onRecordAudioChange = { viewModel.setRecordAudio(it) },
             onBackToReady = {
-                filmingOrientation = FilmingOrientation.VERTICAL
-                currentRoute = AppRoute.RALLY_READY
+                viewModel.setFilmingOrientation(FilmingOrientation.VERTICAL)
+                viewModel.setRoute(AppRoute.RALLY_READY)
             },
-            onMainMenu = {
-                filmingOrientation = FilmingOrientation.VERTICAL
-                currentRoute = AppRoute.START_HAND_AI
-            },
+            onMainMenu = { viewModel.resetToMainMenu() },
             onRecordingAnalyzed = { uri, summary ->
                 replayUri = uri
                 replaySummary = summary
@@ -1314,14 +1381,15 @@ private fun DominantHandAiStartScreen(
                             color = if (isSelected) NeonGreen.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f)
                         )
                     ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(16.dp)) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(12.dp)) {
                             Text(
                                 text = label,
                                 color = Color.White,
-                                fontSize = 22.sp,
+                                fontSize = 18.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                lineHeight = 28.sp,
-                                textAlign = TextAlign.Center
+                                lineHeight = 24.sp,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2
                             )
                         }
                     }
@@ -1982,7 +2050,7 @@ private fun RallyStartOrImportScreen(
                 ) {
                     Text(
                         text = "START RECORDING (6S → LOCK → 60S)",
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -2003,7 +2071,7 @@ private fun RallyStartOrImportScreen(
                 ) {
                     Text(
                         text = "IMPORT VIDEO FOR BODY TRACKING",
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -2109,6 +2177,8 @@ fun GroundstrokeCameraScreen(
     aiMode: AiMode,
     orientation: FilmingOrientation,
     onOrientationChange: (FilmingOrientation) -> Unit,
+    recordAudio: Boolean = true,
+    onRecordAudioChange: (Boolean) -> Unit = {},
     onBackToReady: () -> Unit,
     onMainMenu: () -> Unit,
     onRecordingAnalyzed: (Uri, RallySummary) -> Unit
@@ -2128,6 +2198,7 @@ fun GroundstrokeCameraScreen(
     var secondsRemaining by remember { mutableIntStateOf(RALLY_DURATION_SECONDS) }
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
     val recordedFrames = remember { mutableStateListOf<TrackedPoseFrame>() }
 
@@ -2145,6 +2216,52 @@ fun GroundstrokeCameraScreen(
         analyzer.backhandStyle = backhandStyle
         analyzer.isLeftHanded = isLeftHanded
         analyzer.isFrontCamera = isFrontCamera
+    }
+
+    fun bindCameraUseCases(pv: PreviewView) {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+        cameraProviderFuture.addListener({
+            try {
+                val cameraProvider = cameraProviderFuture.get()
+                val selector = if (isFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(pv.surfaceProvider)
+                }
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(QualitySelector.from(Quality.FHD))
+                    .build()
+                val vc = VideoCapture.withOutput(recorder)
+                videoCapture = vc
+
+                val imageAnalysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                    .also {
+                        it.setAnalyzer(analysisExecutor) { proxy ->
+                            analyzer.analyzeFrame(proxy)
+                        }
+                    }
+
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(
+                    activity,
+                    selector,
+                    preview,
+                    vc,
+                    imageAnalysis
+                )
+            } catch (_: Exception) {
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
+
+    LaunchedEffect(isFrontCamera, orientation, previewViewRef) {
+        val pv = previewViewRef ?: return@LaunchedEffect
+        bindCameraUseCases(pv)
     }
 
     fun cleanupRecordingState() {
@@ -2179,27 +2296,27 @@ fun GroundstrokeCameraScreen(
 
         playCourtBleep(isStartTone = true)
 
-        activeRecording = capture.output
-            .prepareRecording(context, outputOptions)
-            .withAudioEnabled()
-            .start(ContextCompat.getMainExecutor(context)) { event ->
-                if (event is VideoRecordEvent.Finalize && !event.hasError()) {
-                    val uri = event.outputResults.outputUri
-                    val elapsed = (RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(1)
-                    val summary = buildRallySummary(
-                        frames = recordedFrames.toList(),
-                        fallbackMetrics = metrics,
-                        durationSeconds = elapsed,
-                        sport = selectedSport,
-                        stroke = selectedStroke,
-                        shot = selectedShot,
-                        aiMode = aiMode,
-                        isLeftHanded = isLeftHanded,
-                        videoAspectRatio = liveAspectRatio
-                    )
-                    onRecordingAnalyzed(uri, summary)
-                }
+        val pending = capture.output.prepareRecording(context, outputOptions)
+        val configured = if (recordAudio) pending.withAudioEnabled() else pending
+
+        activeRecording = configured.start(ContextCompat.getMainExecutor(context)) { event ->
+            if (event is VideoRecordEvent.Finalize && !event.hasError()) {
+                val uri = event.outputResults.outputUri
+                val elapsed = (RALLY_DURATION_SECONDS - secondsRemaining).coerceAtLeast(1)
+                val summary = buildRallySummary(
+                    frames = recordedFrames.toList(),
+                    fallbackMetrics = metrics,
+                    durationSeconds = elapsed,
+                    sport = selectedSport,
+                    stroke = selectedStroke,
+                    shot = selectedShot,
+                    aiMode = aiMode,
+                    isLeftHanded = isLeftHanded,
+                    videoAspectRatio = liveAspectRatio
+                )
+                onRecordingAnalyzed(uri, summary)
             }
+        }
         isRecording = true
     }
 
@@ -2290,71 +2407,24 @@ fun GroundstrokeCameraScreen(
         }
     }
 
-    val cameraSelector = if (isFrontCamera) {
-        CameraSelector.DEFAULT_FRONT_CAMERA
-    } else {
-        CameraSelector.DEFAULT_BACK_CAMERA
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
         Box(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .then(
-                    if (orientation == FilmingOrientation.VERTICAL) {
-                        Modifier.fillMaxSize()
-                    } else {
-                        Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(16f / 9f)
-                    }
-                )
+            modifier = Modifier.fillMaxSize()
         ) {
-            key("$isFrontCamera-$orientation") {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        val previewView = PreviewView(ctx).apply {
-                            scaleType = PreviewView.ScaleType.FILL_CENTER
-                        }
-                        val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                        cameraProviderFuture.addListener({
-                            val cameraProvider = cameraProviderFuture.get()
-                            val preview = Preview.Builder().build().also {
-                                it.setSurfaceProvider(previewView.surfaceProvider)
-                            }
-
-                            val recorder = Recorder.Builder()
-                                .setQualitySelector(QualitySelector.from(Quality.FHD))
-                                .build()
-                            videoCapture = VideoCapture.withOutput(recorder)
-
-                            val imageAnalysis = ImageAnalysis.Builder()
-                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                .build()
-                                .also {
-                                    it.setAnalyzer(analysisExecutor) { proxy ->
-                                        analyzer.analyzeFrame(proxy)
-                                    }
-                                }
-
-                            cameraProvider.unbindAll()
-                            cameraProvider.bindToLifecycle(
-                                activity,
-                                cameraSelector,
-                                preview,
-                                videoCapture,
-                                imageAnalysis
-                            )
-                        }, ContextCompat.getMainExecutor(ctx))
-                        previewView
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    PreviewView(ctx).apply {
+                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                        previewViewRef = this
+                        bindCameraUseCases(this)
                     }
-                )
-            }
+                }
+            )
 
             GroundstrokeStickOverlay(
                 landmarks = metrics.landmarks,
@@ -2446,18 +2516,38 @@ fun GroundstrokeCameraScreen(
                 Text(
                     text = "${selectedSport.upperLabel} • $selectedShot",
                     color = NeonGreen,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .weight(1f)
-                        .padding(end = 8.dp)
+                        .padding(end = 6.dp)
                         .background(Color(0x99000000), RoundedCornerShape(8.dp))
                         .padding(horizontal = 8.dp, vertical = 5.dp)
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (!recordAudio) AlertOrange else DarkPillBg,
+                        modifier = Modifier.clickable {
+                            if (!isRecording) {
+                                onRecordAudioChange(!recordAudio)
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = if (recordAudio) "Sound" else "No Sound",
+                            color = if (!recordAudio) Color.Black else Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+
                     Surface(
                         shape = CircleShape,
                         color = DarkPillBg,
@@ -2467,10 +2557,10 @@ fun GroundstrokeCameraScreen(
                             text = if (isFrontCamera) "Front" else "Back",
                             color = NeonCyan,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                         )
                     }
 
@@ -2490,10 +2580,10 @@ fun GroundstrokeCameraScreen(
                             text = if (orientation == FilmingOrientation.VERTICAL) "Vert" else "Horiz",
                             color = if (orientation == FilmingOrientation.HORIZONTAL) Color.Black else NeonGreen,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                         )
                     }
                 }
@@ -2582,12 +2672,13 @@ fun GroundstrokeCameraScreen(
                 isRecording -> "STOP & ANALYZE RALLY"
                 isHoldingLock -> "HOLD UP TO LOCK..."
                 hasStartedCountdown -> "COUNTDOWN (${prepSecondsRemaining}S)..."
-                else -> "START RECORDING (6S → LOCK → 60S)"
+                else -> "START (6S → LOCK → 60S)"
             }
             Text(
                 text = btnText,
                 color = if (isRecording) Color.White else Color.Black,
                 fontWeight = FontWeight.ExtraBold,
+                fontSize = 13.sp,
                 maxLines = 1,
                 softWrap = false,
                 modifier = Modifier.padding(horizontal = 12.dp)
