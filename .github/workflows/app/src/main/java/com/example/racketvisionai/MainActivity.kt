@@ -70,7 +70,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewmodel.compose.viewModel as composeViewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -1082,7 +1081,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun RacketVisionApp(
-    appViewModel: RacketVisionViewModel = composeViewModel()
+    appViewModel: RacketVisionViewModel
 ) {
     val context = LocalContext.current
     var hasPermissions by remember {
